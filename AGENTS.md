@@ -267,9 +267,9 @@ openai-project/
 │           ├── styles/                          # 20 个 CSS（含暗/亮主题、响应式）
 │           ├── utils/                           # highlight / mermaid / mermaidExtract / media / adminData / main
 │           └── __tests__/                       # vitest
-│               ├── setup.ts / helpers.ts（24 个 *.test.ts）
+│               ├── setup.ts / helpers.ts（25 个 *.test.ts）
 │               ├── auth/ 2 · components/ 7 · composables/ 5 · locales/ 1
-│               └── services/ 3 · stores/ 1 · utils/ 4 · views/ 1
+│               └── services/ 4 · stores/ 1 · utils/ 4 · views/ 1
 │
 ├── .claude/                     # Claude Code 本地配置（gitignore）
 │   └── settings.local.json
@@ -568,7 +568,9 @@ HTTP ──► routes/  (Flask Blueprint)
 
 **硬性约束**：进入 JS chunk 的内容不得包含任何随构建变化的值（时间戳、随机数、commit hash）。
 
-原因：前端由 EdgeOne 托管，边缘节点会缓存 `index.html`（实测 `Age` 可达 4700 秒，`Cache-Control: no-cache` 不被遵守）。若每次构建的 chunk 哈希都变，用户可能拿到旧版 HTML，而它引用的 chunk 已被新部署删除 → 资源 miss → SPA 回退返回 HTML → 浏览器按 `/assets/*` 规则缓存 → 报 `MIME type of "text/html"`，清站点缓存前无法恢复。
+原因：前端由 EdgeOne 托管，边缘节点会缓存 `index.html`（`Cache-Control: no-cache` 不被遵守，实测边缘 `Age` 已达约 14 天，即 1,200,366 秒）。若每次构建的 chunk 哈希都变，用户可能拿到旧版 HTML，而它引用的 chunk 已被新部署删除 → 资源 miss → SPA 回退返回 HTML → 浏览器按 `/assets/*` 规则缓存 → 报 `MIME type of "text/html"`，清站点缓存前无法恢复。2026-11-27 实测缺失的 `/assets/*.js` 同样仍返回 200 + `text/html`（响应体 1397 字节），边缘 `Age` 1,212,339 秒、`EO-Cache-Status: Cache Hit`，`max-age=600` 并未让它自动恢复。
+
+**边界**：确定性构建只覆盖「同源码 / 同依赖 / 同构建环境」的重部署。真实代码变更仍会换哈希 —— 新部署删掉旧 chunk 后，已打开的页面依赖 `src/services/chunkRecovery.ts` 的兜底（会话内自动刷新一次，仍失败则提示手动刷新），不能指望构建可复现就能完全消除 miss。
 
 - 构建时间不通过 `vite define` 注入，改为由 `vite.config.ts` 的 `build-time-injector` 插件注入 `index.html` 的 `window.__BUILD_TIME__`；`src/services/version.ts` 从 `globalThis.__BUILD_TIME__` 读取。
 - `__APP_VERSION__` 取 `package.json` 的 `npm_package_version`，固定值，不允许回退到时间戳。
@@ -729,7 +731,7 @@ npm run test:coverage                  # 覆盖率
 ```
 
 - 配置：`vitest.config.ts`（`happy-dom`，`src/__tests__/**/*.test.ts`，覆盖率范围 `composables/` + `services/`）。
-- 当前 24 个测试文件 / 210 个用例（含 `components/ChatContent.test.ts` 与 `composables/chat*` / `useChat*` 单测）。
+- 当前 25 个测试文件 / 224 个用例（含 `components/ChatContent.test.ts`、`composables/chat*` / `useChat*` 与 `services/chunkRecovery.test.ts` 单测）。
 - 新增 composable → `src/__tests__/composables/*.test.ts`；新增 API 服务函数 → `src/__tests__/services/*.test.ts`。
 
 ### 7.3 CI 门禁（GitHub Actions）
@@ -822,4 +824,4 @@ npm run test:coverage                  # 覆盖率
 - `cyf/project/fe/nginx.conf.tpl` —— 前端 Nginx 模板。
 - `doc/frontend-edgeone-deployment-plan.md` —— 当前 EdgeOne/API 架构、各平台配置、宝塔续签、前后端发布及回滚手册。
 - `cyf/project/fe/nginx-api.conf.tpl` —— 独立 HTTPS API 与文件入口模板。
-- `cyf/project/fe/verify-deploy.sh` —— 线上前端部署自检：静态资源 MIME 类型与缓存策略。
+- `cyf/project/fe/verify-deploy.sh` —— 线上前端部署自检：静态资源状态/MIME 与缺失资源非 200 校验。

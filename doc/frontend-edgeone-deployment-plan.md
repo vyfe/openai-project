@@ -120,9 +120,9 @@ but the server responded with a MIME type of "text/html".
 
 排查顺序：**先确认服务器侧是否正常**（`curl -I https://chat-h.cc/assets/<文件名>` 看 `Content-Type`）。若服务器返回 `application/javascript`，问题就在浏览器本地缓存，清站点缓存即可恢复。
 
-#### 触发条件：构建产物必须是确定性的
+#### 确定性构建的作用与边界
 
-上面那个窗口期之所以会伤到用户，是因为 **EdgeOne 边缘节点会缓存 `index.html`（实测 `Age` 可达 4700 秒，`Cache-Control: no-cache` 不被遵守）**。于是用户可能拿到**旧版 HTML**，而它引用的 chunk 已被新部署删除：
+上面那个窗口期之所以会伤到用户，是因为 **EdgeOne 边缘节点会缓存 `index.html`（`Cache-Control: no-cache` 不被遵守，实测边缘 `Age` 已达约 14 天，即 1,200,366 秒）**。于是用户可能拿到**旧版 HTML**，而它引用的 chunk 已被新部署删除：
 
 ```
 旧 HTML  ──引用──►  旧 chunk 哈希（比如 index-FTgCRYNU.js）
@@ -134,7 +134,7 @@ but the server responded with a MIME type of "text/html".
 
 路由懒加载 chunk 同样受影响，会表现为 `Failed to fetch dynamically imported module`。
 
-**只要构建是确定性的，这条链就断了**：新旧部署的 chunk 文件名完全相同，旧 HTML 引用的文件在新部署里依然存在，永远不会 miss。2026-11-07 已修掉这个非确定性来源 —— `vite.config.ts` 原先用 `define` 把构建时刻注入 `__BUILD_TIME__`，它经 `src/services/version.ts` 渗进几乎所有应用 chunk，导致**每次构建所有应用 chunk 哈希都变**（实测间隔 2 秒的两次构建产物全不同）。现在构建时间改为注入 `index.html` 的 `window.__BUILD_TIME__`，不进 JS chunk，产物可复现。
+**确定性构建只能覆盖「源码、依赖和构建环境一致」的重部署**：这种情况下新旧部署的 chunk 文件名完全相同，旧 HTML 引用的文件在新部署里依然存在，不会 miss。但**真实代码变更一定会换哈希** —— 新部署删掉旧 chunk 之后，已经打开的页面或边缘缓存里的旧 HTML 仍然引用它，miss 依旧会发生，链路并没有被彻底切断。2026-11-07 已修掉构建产物里的非确定性来源 —— `vite.config.ts` 原先用 `define` 把构建时刻注入 `__BUILD_TIME__`，它经 `src/services/version.ts` 渗进几乎所有应用 chunk，导致**每次构建所有应用 chunk 哈希都变**（实测间隔 2 秒的两次构建产物全不同）。现在构建时间改为注入 `index.html` 的 `window.__BUILD_TIME__`，不进 JS chunk，产物可复现。
 
 **这条约束对以后改构建配置同样重要**：任何进入 chunk 内容的构建期变量（时间戳、随机数、commit hash）都会让产物哈希漂移，把部署变成非原子操作。如需在页面展示构建时间，走 `index.html` 注入或运行时计算。
 
@@ -146,7 +146,9 @@ npm run build && cp -r dist /tmp/b1 && npm run build && cp -r dist /tmp/b2
 diff <(ls /tmp/b1/assets) <(ls /tmp/b2/assets)   # 应无输出
 ```
 
-因此 `/assets/*` 的缓存策略刻意不用一年期 + `immutable`，改为 `public, max-age=600, must-revalidate`：靠 ETag 协商仍能拿到 304；而窗口期 miss 的回退最多影响 10 分钟，浏览器会自动重新校验恢复。代价是每 10 分钟一次条件请求，性能损失可忽略。
+因此 `/assets/*` 的缓存策略刻意不用一年期 + `immutable`，改为 `public, max-age=600, must-revalidate`：靠 ETag 协商仍能拿到 304，**浏览器侧的理论影响窗口约 10 分钟**。但 2026-11-27 实测，缺失的 `/assets/*.js` 仍返回 **200 + `text/html`**（响应体 1397 字节），EdgeOne 边缘响应的 `Age` 已达 **1,212,339 秒（约 14 天）**、`EO-Cache-Status: Cache Hit` —— 边缘早就把这份 HTML 缓存住了，`max-age=600` 并没有让它在 10 分钟内自动恢复。**缓存头只能降低影响半径，根治要收敛 SPA 回退（让 `/assets/*` 不落到 `/index.html`）或保留历史资源。** 代价是每 10 分钟一次条件请求，性能损失可忽略。
+
+**前端兜底**：由于边缘可能已经长期缓存了这份 HTML、无法靠刷新自愈，`src/services/chunkRecovery.ts` 在 `vite:preloadError` 与 `router.onError` 上挂了兜底：会话内第一次遇到 chunk 加载失败自动 `location.reload()` 一次（`sessionStorage` 记录 `chunk_reload_attempted` 标记），重载后仍失败则展示「页面需要刷新」的手动刷新提示，**绝不再做第二次自动刷新**，禁止刷新循环。注册点必须在 `app.use(router)` 之前 —— `use(router)` 会触发首次导航并开始加载路由懒加载 chunk。
 
 调整 `edgeone.json` 后需重新部署才生效。每次部署后用自检脚本确认：
 
@@ -154,7 +156,7 @@ diff <(ls /tmp/b1/assets) <(ls /tmp/b2/assets)   # 应无输出
 bash cyf/project/fe/verify-deploy.sh https://chat-h.cc
 ```
 
-脚本会逐个校验首页引用的静态资源的 HTTP 状态与 MIME 类型，并探测缺失资源回退的 `Cache-Control`，任一项不达标即退出码非 0。
+脚本用单次 GET 校验首页（状态码必须是 200、最终 `Content-Type` 必须是 `text/html`，否则失败），逐个校验首页引用的静态资源的 HTTP 状态、最终 MIME 类型与最终 origin（MIME 只取最终响应头块；JS 接受 `application/javascript` 与 `text/javascript`；跨域资产跳转默认失败，需显式 CORS 校验），并断言**缺失的 `/assets/*` 路径只能返回 404 / 403 / 410**（跟随重定向后按最终状态判定，任何 2xx / 3xx / 5xx 都算失败）—— 这条不变式直接对应"SPA 回退不得覆盖静态资源"。当前 EdgeOne 全路径回退未收敛时本项会红，这是真实缺陷，不是误报，不要为了让脚本变绿而放宽断言。任一项不达标即退出码非 0。
 
 ## 4. 后续前端开发与发布
 
