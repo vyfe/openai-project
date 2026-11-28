@@ -40,6 +40,53 @@ SUPPORTED_INDICATOR_GROUPS = (
     "ma", "boll", "macd", "kdj", "td_sequential", "bottom_structure", "top_structure",
 )
 
+# 常量 JSON：params_json 每条记录都一样，提前序列化一次，
+# 避免在十万级记录循环里重复 json.dumps（纯 CPU 开销）。
+DEFAULT_INDICATOR_WINDOWS_JSON = json.dumps(DEFAULT_INDICATOR_WINDOWS, ensure_ascii=False)
+TD_SEQUENTIAL_PARAMS_JSON = json.dumps(TD_SEQUENTIAL_PARAMS, ensure_ascii=False)
+BOTTOM_STRUCTURE_PARAMS_JSON = json.dumps(BOTTOM_STRUCTURE_PARAMS, ensure_ascii=False)
+TOP_STRUCTURE_PARAMS_JSON = json.dumps(TOP_STRUCTURE_PARAMS, ensure_ascii=False)
+
+
+def _normalize_since_date(since_date) -> Optional[object]:
+    """把 since_date 规整成 date 对象；非法值返回 None（表示不过滤）。"""
+    if since_date is None:
+        return None
+    if isinstance(since_date, datetime):
+        return since_date.date()
+    if isinstance(since_date, str):
+        text = since_date.strip()
+        if not text:
+            return None
+        try:
+            return datetime.strptime(text[:10], "%Y-%m-%d").date()
+        except ValueError:
+            return None
+    return since_date
+
+
+def _macd_dif_series(bars: list, snapshots: list[dict]) -> list:
+    """构造与 bars 等长的 macd_dif 序列，供底/顶结构函数复用。
+
+    _compute_indicator_snapshot 会跳过 close_price 为空的 bar，
+    直接 zip(bars, snapshots) 会整体错位；这里按同样的跳过规则补 None 对齐。
+
+    复用意义：底/顶结构只需要 macd_dif，而 macd 参数不受
+    {"ma_windows": [], "boll_window": 20} 这类 override 影响，
+    所以 DIF 值与主快照完全一致——可以复用，不必再跑一遍 O(N²) 的快照计算。
+    """
+    values = [snap["value"].get("macd_dif") for snap in snapshots or []]
+    aligned: list = []
+    index = 0
+    for bar in bars:
+        if getattr(bar, "close_price", None) is None:
+            aligned.append(None)
+            continue
+        aligned.append(values[index] if index < len(values) else None)
+        index += 1
+    return aligned
+
+
 # 各指标在请求周期下的最少前置 K 线根数。
 # 调用方自行按 interval 换算成日历天 / 分钟数再去拉数据；这里只表达"算这个指标至少需要多少根 bar"。
 INDICATOR_BASE_LOOKBACK = {
@@ -774,14 +821,22 @@ def _indicator_records_for_symbol(
     adjust_flag: str,
     bars: list[QuantDailyBar],
     indicator_groups: Optional[Iterable[str]] = None,
+    since_date=None,
+    snapshots=None,
 ) -> list[dict]:
     if not bars:
         return []
-    snapshots = _compute_indicator_snapshot(bars)
+    if snapshots is None:
+        snapshots = _compute_indicator_snapshot(bars)
     records = []
     bar_index = {id(bar): idx + 1 for idx, bar in enumerate(bars)}
+    now = datetime.now()
     for snapshot in snapshots:
         bar = snapshot["bar"]
+        # since_date 之前的 bar 指标值不会变（所有指标都是因果的），
+        # 跳过即可避免把全历史结果塞进内存。
+        if since_date is not None and bar.trade_date < since_date:
+            continue
         value = snapshot["value"]
         for name, payload in value.items():
             if payload is None:
@@ -797,26 +852,29 @@ def _indicator_records_for_symbol(
                     "adjust_flag": adjust_flag,
                     "indicator_name": name,
                     "indicator_version": INDICATOR_SET_VERSION,
-                    "params_json": json.dumps(DEFAULT_INDICATOR_WINDOWS, ensure_ascii=False),
+                    "params_json": DEFAULT_INDICATOR_WINDOWS_JSON,
                     "value_json": json.dumps({"value": payload}, ensure_ascii=False),
                     "source_bar_count": bar_index.get(id(bar), 0),
                     "source_run_id": bar.source_run_id or "",
                     "data_source_version": bar.data_source_version or "",
-                    "created_at": datetime.now(),
-                    "updated_at": datetime.now(),
+                    "created_at": now,
+                    "updated_at": now,
                 }
             )
     return records
 
 
-def _td_records_for_symbol(symbol: str, adjust_flag: str, bars: list[QuantDailyBar]) -> list[dict]:
+def _td_records_for_symbol(symbol: str, adjust_flag: str, bars: list[QuantDailyBar], since_date=None) -> list[dict]:
     td_results = compute_td_sequential(bars)
     if not td_results:
         return []
     bar_index = {id(bar): idx + 1 for idx, bar in enumerate(bars)}
     records = []
+    now = datetime.now()
     td_counters = ("td_buy_setup", "td_buy_countdown", "td_sell_setup", "td_sell_countdown")
     for bar in bars:
+        if since_date is not None and bar.trade_date < since_date:
+            continue
         date_key = _date_key(bar.trade_date)
         td = td_results.get(date_key)
         if not td:
@@ -834,13 +892,13 @@ def _td_records_for_symbol(symbol: str, adjust_flag: str, bars: list[QuantDailyB
                     "adjust_flag": adjust_flag,
                     "indicator_name": name,
                     "indicator_version": INDICATOR_SET_VERSION,
-                    "params_json": json.dumps(TD_SEQUENTIAL_PARAMS, ensure_ascii=False),
+                    "params_json": TD_SEQUENTIAL_PARAMS_JSON,
                     "value_json": json.dumps({"value": value}, ensure_ascii=False),
                     "source_bar_count": bar_index.get(id(bar), 0),
                     "source_run_id": bar.source_run_id or "",
                     "data_source_version": bar.data_source_version or "",
-                    "created_at": datetime.now(),
-                    "updated_at": datetime.now(),
+                    "created_at": now,
+                    "updated_at": now,
                 }
             )
         signal = td.get("td_signal")
@@ -854,25 +912,28 @@ def _td_records_for_symbol(symbol: str, adjust_flag: str, bars: list[QuantDailyB
                     "adjust_flag": adjust_flag,
                     "indicator_name": "td_signal",
                     "indicator_version": INDICATOR_SET_VERSION,
-                    "params_json": json.dumps(TD_SEQUENTIAL_PARAMS, ensure_ascii=False),
+                    "params_json": TD_SEQUENTIAL_PARAMS_JSON,
                     "value_json": json.dumps({"value": signal}, ensure_ascii=False),
                     "source_bar_count": bar_index.get(id(bar), 0),
                     "source_run_id": bar.source_run_id or "",
                     "data_source_version": bar.data_source_version or "",
-                    "created_at": datetime.now(),
-                    "updated_at": datetime.now(),
+                    "created_at": now,
+                    "updated_at": now,
                 }
             )
     return records
 
 
-def _bottom_records_for_symbol(symbol: str, adjust_flag: str, bars: list[QuantDailyBar]) -> list[dict]:
-    bottom_results = compute_bottom_structure(bars)
+def _bottom_records_for_symbol(symbol: str, adjust_flag: str, bars: list[QuantDailyBar], since_date=None, dif_series=None) -> list[dict]:
+    bottom_results = compute_bottom_structure(bars, macd_dif_series=dif_series)
     if not bottom_results:
         return []
     bar_index = {id(bar): idx + 1 for idx, bar in enumerate(bars)}
     records = []
+    now = datetime.now()
     for bar in bars:
+        if since_date is not None and bar.trade_date < since_date:
+            continue
         date_key = _date_key(bar.trade_date)
         row = bottom_results.get(date_key)
         if not row or not row.get("bottom_divergence"):
@@ -886,25 +947,28 @@ def _bottom_records_for_symbol(symbol: str, adjust_flag: str, bars: list[QuantDa
                 "adjust_flag": adjust_flag,
                 "indicator_name": "bottom_divergence",
                 "indicator_version": INDICATOR_SET_VERSION,
-                "params_json": json.dumps(BOTTOM_STRUCTURE_PARAMS, ensure_ascii=False),
+                "params_json": BOTTOM_STRUCTURE_PARAMS_JSON,
                 "value_json": json.dumps({"value": True}, ensure_ascii=False),
                 "source_bar_count": bar_index.get(id(bar), 0),
                 "source_run_id": bar.source_run_id or "",
                 "data_source_version": bar.data_source_version or "",
-                "created_at": datetime.now(),
-                "updated_at": datetime.now(),
+                "created_at": now,
+                "updated_at": now,
             }
         )
     return records
 
 
-def _top_records_for_symbol(symbol: str, adjust_flag: str, bars: list[QuantDailyBar]) -> list[dict]:
-    top_results = compute_top_structure(bars)
+def _top_records_for_symbol(symbol: str, adjust_flag: str, bars: list[QuantDailyBar], since_date=None, dif_series=None) -> list[dict]:
+    top_results = compute_top_structure(bars, macd_dif_series=dif_series)
     if not top_results:
         return []
     bar_index = {id(bar): idx + 1 for idx, bar in enumerate(bars)}
     records = []
+    now = datetime.now()
     for bar in bars:
+        if since_date is not None and bar.trade_date < since_date:
+            continue
         date_key = _date_key(bar.trade_date)
         row = top_results.get(date_key)
         if not row or not row.get("top_divergence"):
@@ -918,13 +982,13 @@ def _top_records_for_symbol(symbol: str, adjust_flag: str, bars: list[QuantDaily
                 "adjust_flag": adjust_flag,
                 "indicator_name": "top_divergence",
                 "indicator_version": INDICATOR_SET_VERSION,
-                "params_json": json.dumps(TOP_STRUCTURE_PARAMS, ensure_ascii=False),
+                "params_json": TOP_STRUCTURE_PARAMS_JSON,
                 "value_json": json.dumps({"value": True}, ensure_ascii=False),
                 "source_bar_count": bar_index.get(id(bar), 0),
                 "source_run_id": bar.source_run_id or "",
                 "data_source_version": bar.data_source_version or "",
-                "created_at": datetime.now(),
-                "updated_at": datetime.now(),
+                "created_at": now,
+                "updated_at": now,
             }
         )
     return records
@@ -935,14 +999,27 @@ def upsert_daily_indicators(
     adjust_flag: str = "qfq",
     trade_date=None,
     indicator_names: Optional[Iterable[str]] = None,
+    since_date=None,
 ) -> dict:
     """批量写入 QuantDailyIndicator 表。
 
     indicator_names: 可选过滤（白名单）；None = 全部指标组（MA/BOLL/MACD/KDJ/TD/底部结构/顶部结构）
+
+    since_date: 只重算并写入 trade_date >= since_date 的指标行（None = 全量）。
+
+    所有指标都是**因果**的（MA/BOLL/MACD/KDJ 只看 [i-window, i]，
+    九转与底/顶背离只看 [i-lookback, i)），某日指标只依赖不晚于该日的 bar。
+    因此增量导入日线时，只需重算被影响日期区间内的指标——
+    早于 since_date 的行值不会变，重写纯属浪费。
+
+    这个过滤是必要的性能保护：22 只标的 × 约 477 根日线 × 13 个指标 ≈ 13.7 万条记录，
+    全量重算会把它们全部堆在内存里（实测单次导入 +114MB、耗时 117s），
+    在 1.7G 内存的生产机上足以被 OOM Killer 杀掉。
     """
     if not symbols:
         return {"symbols": [], "records": 0}
     target_date = trade_date or datetime.now().date()
+    since = _normalize_since_date(since_date)
     group_filter = list(indicator_names) if indicator_names else None
     wants_basic = group_filter is None or bool({"ma", "boll", "macd", "kdj"} & {g.lower() for g in group_filter})
     wants_td = group_filter is None or "td_sequential" in {g.lower() for g in group_filter}
@@ -954,14 +1031,28 @@ def upsert_daily_indicators(
         bars = _load_bars(symbol, adjust_flag, target_date)
         if not bars:
             continue
+        # 计算始终基于全历史 bar（保证 MA/MACD 等的前置窗口正确），
+        # 只有输出阶段按 since_date 裁剪。
+        #
+        # 快照只算一次：_compute_indicator_snapshot 是 O(N²)（每根 bar 重建前缀并重算 MACD EMA），
+        # 底/顶结构只需要其中的 macd_dif，复用即可省掉两遍全量重算——
+        # 与读路径 compute_indicators 的做法保持一致。
+        ordered = _ordered_bars(bars)
+        snapshots = None
+        dif_series = None
+        if wants_basic or wants_bottom or wants_top:
+            snapshots = _compute_indicator_snapshot(ordered)
+            dif_series = _macd_dif_series(ordered, snapshots)
         if wants_basic:
-            all_records.extend(_indicator_records_for_symbol(symbol, adjust_flag, bars, group_filter))
+            all_records.extend(
+                _indicator_records_for_symbol(symbol, adjust_flag, ordered, group_filter, since, snapshots)
+            )
         if wants_td:
-            all_records.extend(_td_records_for_symbol(symbol, adjust_flag, bars))
+            all_records.extend(_td_records_for_symbol(symbol, adjust_flag, ordered, since))
         if wants_bottom:
-            all_records.extend(_bottom_records_for_symbol(symbol, adjust_flag, bars))
+            all_records.extend(_bottom_records_for_symbol(symbol, adjust_flag, ordered, since, dif_series))
         if wants_top:
-            all_records.extend(_top_records_for_symbol(symbol, adjust_flag, bars))
+            all_records.extend(_top_records_for_symbol(symbol, adjust_flag, ordered, since, dif_series))
 
     if not all_records:
         return {"symbols": symbols, "records": 0}

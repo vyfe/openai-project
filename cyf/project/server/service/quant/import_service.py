@@ -205,7 +205,15 @@ def import_bundle(bundle: dict, file_name: str = "", payload_bytes: Optional[byt
             if unique_symbols:
                 try:
                     adjust_flag = str(bar_rows[0].get("adjust_flag") or "qfq")
-                    upsert_daily_indicators(symbols=unique_symbols, adjust_flag=adjust_flag)
+                    # 只重算本次导入覆盖到的日期区间的指标：指标均为因果，
+                    # 更早日期的 bar 没变，其指标值也不会变（详见 indicator_service.upsert_daily_indicators）。
+                    trade_dates = [row.get("trade_date") for row in bar_rows if row.get("trade_date")]
+                    since_date = min(trade_dates) if trade_dates else None
+                    upsert_daily_indicators(
+                        symbols=unique_symbols,
+                        adjust_flag=adjust_flag,
+                        since_date=since_date,
+                    )
                 except Exception as exc:
                     logging.getLogger("quant").warning(
                         "指标写入失败（不影响导入结果）symbols=%s err=%s",
