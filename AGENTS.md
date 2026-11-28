@@ -657,11 +657,34 @@ HTTP ──► routes/  (Flask Blueprint)
 
 `start-prod.sh` 默认运行路径是 `$HOME/openai-project`（写死在脚本顶部）。后端依赖 `uwsgi` + `nginx`；Nginx 转发示例见 `README.md` 和 `cyf/project/fe/nginx.conf.tpl`。
 
+#### 5.2.1 生产机内存约束与看门狗（重要）
+
+生产机只有 **1713MB RAM + 1024MB swap**，同机还跑着 6 个 docker 容器。
+后端 uWSGI 曾因内存耗尽被 OOM Killer 杀掉（2026-11-26 21:18 离线 37 小时）。
+
+- **`conf/uwsgi.ini` 必须保留** `max-requests`（定期 respawn worker 释放 SQLite 页缓存 / 内存碎片）、
+  `buffer-size=8388608`（不要改回 50MB）、`OPENBLAS/OMP/MKL_NUM_THREADS=1`。
+- **`quant/db.py` 的 `cache_size` 不要调回 `-64*1024`**（64MB/连接），当前为 `-8*1024`。
+- **`service/quant/trade_calendar_service.py` 的 `exchange_calendars` 必须保持懒加载**：
+  该库依赖 pandas + scipy/OpenBLAS，模块级 import 会让每个 uWSGI 进程多背 66MB 常驻内存。
+- **看门狗**：仓库根目录 `keepalive-server.sh`，已注册为宝塔「计划任务」每分钟巡检
+  `http://127.0.0.1:39997/health`，异常自动拉起 uWSGI（带 180s 冷却）。
+  **部署前必须先暂停这个任务**（解压期间抢拉会读到半成品代码），部署完再恢复。
+- **生产机禁止跑 `docker build`**——2026-11-26 21:17 的看板重建直接把 uWSGI master 挤爆。
+- **指标必须增量重算**：`upsert_daily_indicators(since_date=...)` 按导入日期区间过滤输出，
+  且底/顶结构复用主快照的 macd_dif（`_macd_dif_series`）。
+  改这里时注意——所有指标都是因果的（只看 `[i-window, i]`），
+  早于导入起点的指标值不可能变，跳过重写是等价变换；
+  但**不要**为了提速去截断计算用的 bar 序列（会改变 MACD/KDJ 数值 → 影响交易信号）。
+
+完整事故分析、效果实测与排查速查见
+[`doc/production-oom-hardening.md`](doc/production-oom-hardening.md)。
+
 ### 5.3 首次运行前
 
 - `start-prod.sh` 默认无执行权限：先 `chmod +x start-prod.sh`（`start-prod-quant` 已带可执行位）。
 - `cyf/project/server/conf/conf.ini` 从 `conf.ini.tpl` 拷贝后填实际 `api_key` / `api_host` / `quant.ths_api_key` / `quant.feishu_*` 等。
-- `start-prod-quant` 的 Agent 登录凭据不再内置于脚本：优先读环境变量 `QUANT_LOGIN_USER` / `QUANT_LOGIN_PASSWORD`，其次读服务器受控文件 `$HOME/openai-project/.quant-credentials`（每行 `KEY=VALUE`，权限 600）；两者都缺失时脚本明确报错退出。首次切换需在服务器创建该文件，调度 Worker 不需要凭据。
+- `start-prod-quant` 的 Agent 登录凭据不再内置于脚本，也不走命令行参数：优先读环境变量 `QUANT_LOGIN_USER` / `QUANT_LOGIN_PASSWORD`，其次读服务器受控文件 `$HOME/openai-project/.quant-credentials`（每行 `KEY=VALUE`，权限 600）；两者都缺失时脚本明确报错退出。启动脚本把值**导出为环境变量**传给 Agent（`export QUANT_LOGIN_USER QUANT_LOGIN_PASSWORD`），不再用 `--user/--password`——命令行会出现在 `/proc/<pid>/cmdline`，同机任何用户都能读到明文密码。Agent 侧另有兜底读取逻辑（`cyf/project/server/quant_client/credentials.py`：命令行 > 环境变量 > 凭据文件），所以手工跑 Agent 也能直接读文件。
 - 该文件同样走「模板 → 复制 → 填值」模式：仓库根目录 [`.quant-credentials.tpl`](.quant-credentials.tpl) 是只有占位符的模板，部署时 `cp .quant-credentials.tpl .quant-credentials` 后填入实际账号并 `chmod 600`。与 `conf.ini.tpl` 一样，模板入库、实际文件由 `.gitignore` 拦截。
 
 ---
@@ -803,6 +826,7 @@ npm run test:coverage                  # 覆盖率
 - `doc/quant/data-sources-overview.md` —— 行情数据源总览（provider 能力对比与选型）。
 - `doc/quant/indicator-extension-playbook.md` —— 量化指标横向扩展开发指南（registry → compute → IDE/回测/测试 五步）
 - `doc/quant/report-feishu-delivery.md` —— 报告 → 飞书投递链路
+- `doc/production-oom-hardening.md` —— 生产机 OOM 事故分析与加固（uWSGI 内存参数、看门狗、指标全量重算待修项）
 
 > 索引只列仓库内实际存在的文档；新增或删除 `doc/` 下文件时同步维护本节，避免死链。
 

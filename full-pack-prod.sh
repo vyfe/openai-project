@@ -28,7 +28,8 @@ echo "🚚 将start-prod.sh、start-prod-quant、requirements.txt复制到dist�
 cp requirements.txt "$DIST_DIR/"
 cp start-prod.sh "$DIST_DIR/"
 cp start-prod-quant "$DIST_DIR/"
-echo "✅ start-prod.sh、start-prod-quant已复制到dist目录"
+cp keepalive-server.sh "$DIST_DIR/"
+echo "✅ start-prod.sh、start-prod-quant、keepalive-server.sh已复制到dist目录"
 
 echo "🗜️  开始打包整个dist目录..."
 
@@ -52,6 +53,7 @@ rm -f dist/server.tar.gz
 rm -f dist/fe.tar.gz
 rm -f dist/start-prod.sh
 rm -f dist/start-prod-quant
+rm -f dist/keepalive-server.sh
 rm -f dist/nginx.conf.tpl
 rm -f dist/requirements.txt
 echo "✅ 原始文件已删除"
