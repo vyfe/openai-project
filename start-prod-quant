@@ -297,12 +297,14 @@ if [ "$START_AGENT" = true ]; then
     : > "$AGENT_LOG"
     (
         cd "$SERVER_DIR"
+        # 凭据通过环境变量传给 Agent，不走命令行参数：
+        # 命令行会出现在 /proc/<pid>/cmdline，同机任何用户都能读到明文密码；
+        # 环境变量只在 /proc/<pid>/environ 里，仅同用户和 root 可读。
+        export QUANT_LOGIN_USER QUANT_LOGIN_PASSWORD
         while true; do
             "$PYTHON_BIN" worker/quant_data_agent.py run-once \
                 --server-url "$SERVER_URL" \
-                --client-id "prod-local-client" \
-                --user "$QUANT_LOGIN_USER" \
-                --password "$QUANT_LOGIN_PASSWORD" >>"$AGENT_LOG" 2>&1 || true
+                --client-id "prod-local-client" >>"$AGENT_LOG" 2>&1 || true
             sleep 15
         done
     ) &

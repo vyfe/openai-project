@@ -4,10 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 from typing import List
 
 from quant_client.bundle_builder import build_fetch_bundle, write_bundle
 from quant_client.constants import SUPPORTED_TASK_TYPES, TASK_TYPE_BY_FREQUENCY
+from quant_client.credentials import CredentialsError, load_login_credentials
 from quant_client.http_client import QuantTaskClient
 from quant_client.provider_factory import list_supported_providers
 
@@ -34,11 +36,17 @@ def _read_symbols(args) -> List[str]:
 
 
 def _build_client(args) -> QuantTaskClient:
+    # 凭据优先来自环境变量 / 600 权限的凭据文件；命令行参数只作为兜底，
+    # 因为命令行会出现在 /proc/<pid>/cmdline，同机任何用户都看得到。
+    user, password = load_login_credentials(
+        cli_user=getattr(args, "user", "") or "",
+        cli_password=getattr(args, "password", "") or "",
+    )
     return QuantTaskClient(
         base_url=args.server_url,
         token=getattr(args, "token", "") or "",
-        user=getattr(args, "user", "") or "",
-        password=getattr(args, "password", "") or "",
+        user=user,
+        password=password,
         timeout=getattr(args, "timeout", 60) or 60,
     )
 
@@ -150,8 +158,8 @@ def build_parser():
     claim_parser.add_argument("--server-url", required=True, help="服务端地址，例如 http://localhost:39997")
     claim_parser.add_argument("--client-id", required=True, help="客户端标识")
     claim_parser.add_argument("--token", help="Bearer token")
-    claim_parser.add_argument("--user", help="用户名")
-    claim_parser.add_argument("--password", help="密码")
+    claim_parser.add_argument("--user", help="用户名（兜底；优先用环境变量 QUANT_LOGIN_USER 或 .quant-credentials）")
+    claim_parser.add_argument("--password", help="密码（兜底；命令行会暴露给同机所有用户，生产勿用）")
     claim_parser.add_argument("--timeout", type=int, default=60, help="请求超时秒数")
     claim_parser.set_defaults(func=cmd_claim_task)
 
@@ -159,8 +167,8 @@ def build_parser():
     run_parser.add_argument("--server-url", required=True, help="服务端地址，例如 http://localhost:39997")
     run_parser.add_argument("--client-id", required=True, help="客户端标识")
     run_parser.add_argument("--token", help="Bearer token")
-    run_parser.add_argument("--user", help="用户名")
-    run_parser.add_argument("--password", help="密码")
+    run_parser.add_argument("--user", help="用户名（兜底；优先用环境变量 QUANT_LOGIN_USER 或 .quant-credentials）")
+    run_parser.add_argument("--password", help="密码（兜底；命令行会暴露给同机所有用户，生产勿用）")
     run_parser.add_argument("--timeout", type=int, default=60, help="请求超时秒数")
     run_parser.set_defaults(func=cmd_run_once)
 
@@ -170,7 +178,11 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except CredentialsError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":
