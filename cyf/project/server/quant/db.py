@@ -21,7 +21,10 @@ quant_db = SqliteExtDatabase(
         "journal_mode": "wal",
         "foreign_keys": 1,
         "busy_timeout": 5000,
-        "cache_size": -64 * 1024,
+        # SQLite 页缓存上限（负值 = KB）。原为 -64*1024（64MB/连接），
+        # 多 worker × 多线程叠加后单进程 RSS 涨到 300~500MB，
+        # 在 1.7G 内存的机器上直接被 OOM Killer 杀掉。8MB 足够本项目的查询量。
+        "cache_size": -8 * 1024,
     },
 )
 
