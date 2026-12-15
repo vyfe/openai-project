@@ -240,6 +240,28 @@ describe('InputArea 多文件上传', () => {
     expect(await uploaded.text()).toBe('# 标题')
   })
 
+  it('markdown 后缀同样转成 TXT（后端白名单只认 md/txt）', async () => {
+    mockUploadByName()
+    const wrapper = mountInputArea('')
+    selectFiles(wrapper, [makeFile('note.markdown', '# 标题', '')])
+    await flushPromises()
+
+    const uploaded = fileApiMock.upload.mock.calls[0][0] as File
+    expect(uploaded.name).toBe('note.txt')
+  })
+
+  it('超过 20MB 的文件直接拒绝，不发上传请求', async () => {
+    mockUploadByName()
+    const wrapper = mountInputArea('')
+    const big = new File([new Uint8Array(21 * 1024 * 1024)], 'big.txt', { type: 'text/plain' })
+    selectFiles(wrapper, [big])
+    await flushPromises()
+
+    expect(fileApiMock.upload).not.toHaveBeenCalled()
+    expect(wrapper.findAll('.file-preview-tag')).toHaveLength(0)
+    expect(ElMessage.error).toHaveBeenCalledWith('文件超过 20MB 上限')
+  })
+
   it('粘贴的附件标记与已上传文件一起发送且不重复', async () => {
     mockUploadByName()
     const wrapper = mountInputArea('看这个 [FILE_URL:https://api.chat-h.cc/download/pasted.png]')

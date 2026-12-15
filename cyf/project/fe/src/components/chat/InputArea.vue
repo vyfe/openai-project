@@ -165,6 +165,8 @@ interface DisplayFile {
 
 const MAX_ATTACHMENTS = 20
 const MAX_CONCURRENT_UPLOADS = 3
+/** 与后端 /download 的单文件上限保持一致（20MB） */
+const MAX_FILE_SIZE = 20 * 1024 * 1024
 
 const props = withDefaults(defineProps<Props>(), {
   sendPreference: 'enter',
@@ -397,13 +399,15 @@ const resolveUploadError = (error: any): string => {
   return error?.message || t('chat.fileUploadFailed')
 }
 
-// MD 文件转成 TXT 上传，兼容上游对 .md 的处理
+// MD / Markdown 文件转成 TXT 上传：后端白名单只认 md，且上游对纯文本更稳
+const MARKDOWN_EXT_RE = /\.(md|markdown)$/i
+
 const toUploadFile = async (raw: File): Promise<File> => {
-  if (raw.type !== 'text/markdown' && !/\.md$/i.test(raw.name)) return raw
+  if (raw.type !== 'text/markdown' && !MARKDOWN_EXT_RE.test(raw.name)) return raw
   if (typeof raw.text !== 'function') {
     throw new Error('无法读取文件内容')
   }
-  const txtFileName = raw.name.replace(/\.md$/i, '.txt')
+  const txtFileName = raw.name.replace(MARKDOWN_EXT_RE, '.txt')
   ElMessage.info(t('chat.markdownConverted', { name: txtFileName }))
   return new File([await raw.text()], txtFileName, { type: 'text/plain' })
 }
@@ -445,6 +449,12 @@ const handleFileChange = (file: any) => {
   const raw: File | undefined = file?.raw || file
   if (!raw || typeof raw.name !== 'string') {
     ElMessage.error(t('chat.fileUploadFailed'))
+    return
+  }
+
+  // 后端单文件上限 20MB，这里先拦一道，避免白跑一次上传
+  if (raw.size > MAX_FILE_SIZE) {
+    ElMessage.error(t('chat.fileTooLarge', { max: Math.round(MAX_FILE_SIZE / 1024 / 1024) }))
     return
   }
 

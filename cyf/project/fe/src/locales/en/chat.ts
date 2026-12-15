@@ -65,7 +65,7 @@ export const enChat = {
   exportFeatureComingSoon: 'Export feature coming soon',
   sendMessageFailed: 'Failed to send message',
   invalidFileType: 'Invalid file type',
-  fileTooLarge: 'File too large',
+  fileTooLarge: 'File exceeds the {max}MB limit',
   fileUploadSuccess: 'File uploaded successfully',
   fileUploadFailed: 'File upload failed',
   selectModel: 'Select Model',
