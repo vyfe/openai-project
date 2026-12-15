@@ -21,7 +21,7 @@
 ### GitHub 与代码
 
 - 仓库：`vyfe/openai-project`，EO Makers GitHub App 仅授权该仓库。
-- EdgeOne 当前生产分支：`codex/edgeone-frontend-deploy`。推送到该分支会自动触发构建流水线，在 EdgeOne“构建部署”点击发布后生效；`master` 当前不作为生产来源。
+- EdgeOne 当前生产分支：`codex/edgeone-frontend-deploy`。推送到该分支会自动触发构建流水线并**自动发布到生产**（2026-12-15 起确认，无需在控制台手动点发布）；`master` 当前不作为生产来源。
 - `services/backendUrl.ts` 统一 API 和文件地址；Axios、令牌刷新、SSE、上传和附件渲染共用配置。
 - 显示附件和发送模型上下文时，将旧 `:4567/download/`、`chat-h.cc:4567/download/` 改为新文件入口，历史数据保留原内容。
 - `package-lock.json` 下载地址统一为 npm 官方 registry，保留依赖版本和 integrity。首次云构建因内网 registry 不可达失败，修复后构建成功。
@@ -163,12 +163,21 @@ bash cyf/project/fe/verify-deploy.sh https://chat-h.cc
 1. 本机按常规功能分支开发。未配置 `VITE_*` 时，开发默认使用 `http://localhost:39997`；需要连接生产 API 时在本地忽略文件 `.env.local` 设置公开地址。
 2. 在 `cyf/project/fe` 执行 `npm ci`、`npm run test`、`npm run build`。新增附件路径复用 `backendUrl.ts`；后端调用复用现有 API 客户端。
 3. 审核通过后，将功能提交集成到 `codex/edgeone-frontend-deploy` 并 push。push 会自动触发 EdgeOne 构建流水线；该分支是当前正式发布入口，合并前核对目标分支和生产变更范围。
-4. 在 EdgeOne“构建部署”确认对应 commit 的流水线构建成功，再点击**发布**使其成为生产部署，然后访问 `https://chat-h.cc`；新代码由浏览器重新请求 HTML 后加载。发布完成后跑一次自检脚本，确认所有静态资源 MIME 正确、缓存策略符合预期：
+4. **不需要再去 EdgeOne 控制台手动点「发布」**（2026-12-15 起确认）：push 后流水线会自动完成构建并发布到生产环境。验证方式是拉取线上首页，比对构建时间戳与本次 push 的 commit 是否对应：
+
+   ```bash
+   curl -s https://chat-h.cc/ | grep -o '__BUILD_TIME__ = "[^"]*"'
+   ```
+
+   典型耗时：push 后约 30～60 秒线上 `__BUILD_TIME__` 刷新为本次构建。构建时间比预期旧时，先看 EdgeOne 流水线状态，再考虑是否需要控制台介入。
+5. 发布完成后跑一次自检脚本，确认所有静态资源 MIME 正确、缓存策略符合预期：
 
    ```bash
    bash cyf/project/fe/verify-deploy.sh https://chat-h.cc
    ```
-5. 验证范围按改动选择：登录/API、SSE、上传下载或对应业务页。API/附件地址配置变化时必须重新构建。
+
+   > ⚠ 截至 2026-12-15，`verify-deploy.sh` 的「缺失 `/assets/*` 只能返回 404/403/410」断言**仍然是红的**——EdgeOne 的全路径 SPA 回退尚未收敛（见 §3.1），这是已知真实缺陷，不是本次发布引入的。其余检查项（首页 MIME、已存在资源的 MIME 与缓存头）必须为绿。
+6. 验证范围按改动选择：登录/API、SSE、上传下载或对应业务页。API/附件地址配置变化时必须重新构建。
 
 本机模拟 EdgeOne 构建：
 
