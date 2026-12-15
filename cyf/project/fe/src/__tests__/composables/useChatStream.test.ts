@@ -1,8 +1,17 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
-import { useChatStream } from '@/composables/chat/useChatStream'
 import type { ChatMessage } from '@/composables/chat/types'
 import type { FormData } from '@/utils/main'
+
+const chatApiMock = vi.hoisted(() => ({
+  sendChatStream: vi.fn(async (..._args: unknown[]) => {}),
+  sendChat: vi.fn(async (..._args: unknown[]) => ({ content: '回答' })),
+  sendImageGeneration: vi.fn(async (..._args: unknown[]) => ({})),
+  cancelChatStream: vi.fn(async (..._args: unknown[]) => ({ success: true })),
+}))
+vi.mock('@/services/api', () => ({ chatAPI: chatApiMock }))
+
+import { useChatStream } from '@/composables/chat/useChatStream'
 
 function createFormData(overrides: Partial<FormData> = {}): FormData {
   return {
@@ -70,6 +79,10 @@ function createStream(messages: ChatMessage[], formData: FormData) {
 }
 
 describe('useChatStream', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
   it('按 contextCount 截取上下文并追加当前问题', () => {
     const messages: ChatMessage[] = [
       { type: 'ai', content: '欢迎', time: '00:00' },
@@ -178,6 +191,23 @@ describe('useChatStream', () => {
       const stream = createStream(messages, createFormData({ contextCount: 0 }))
       const dialog = stream.buildDialogArrayFromSnapshot(messages, '追问', '00:05')
       expect(dialog[dialog.length - 1].content).toBe('追问\n[FILE_URL:https://x/new.png]')
+    })
+
+    it('单条模式下发给后端的消息文本带上跟随附件（流式 / 非流式）', async () => {
+      const messages: ChatMessage[] = [
+        { type: 'user', content: '看图\n[FILE_URL:https://x/a.png]', time: '00:01' },
+        { type: 'ai', content: '回答', time: '00:02' },
+      ]
+
+      const streaming = createStream([...messages], createFormData({ contextCount: 0 }))
+      await streaming.handleSendMessage('追问')
+      expect(chatApiMock.sendChatStream.mock.calls[0][1]).toBe('追问\n[FILE_URL:https://x/a.png]')
+      expect(chatApiMock.sendChatStream.mock.calls[0][3]).toBe('single')
+
+      const nonStreaming = createStream([...messages], createFormData({ contextCount: 0, streamEnabled: false }))
+      await nonStreaming.handleSendMessage('追问')
+      expect(chatApiMock.sendChat.mock.calls[0][1]).toBe('追问\n[FILE_URL:https://x/a.png]')
+      expect(chatApiMock.sendChat.mock.calls[0][2]).toBe('single')
     })
   })
 
