@@ -12,8 +12,6 @@ export interface ChatMessage {
   time: string
   /** 多模态部件 */
   parts?: MessagePart[]
-  /** 用户消息附带的本地文件（仅未上传完成时存在） */
-  file?: File
   /** 附件 / 图片链接 */
   url?: string
   /** 是否为错误占位消息 */
@@ -49,5 +47,4 @@ export interface ChatStreamOptions {
   isRetry?: boolean
   originalIndex?: number
   isContinue?: boolean
-  imageSize?: string
 }

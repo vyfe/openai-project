@@ -66,7 +66,7 @@ const stubs = {
   InputArea: {
     name: 'InputArea',
     props: ['modelValue'],
-    emits: ['update:modelValue', 'send-message', 'file-change', 'clear-file', 'stop-stream'],
+    emits: ['update:modelValue', 'send-message', 'stop-stream'],
     template: '<div class="input-area-stub" />',
   },
   WeChatIcon: { name: 'WeChatIcon', template: '<span class="wechat-stub" />' },
