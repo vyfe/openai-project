@@ -65,7 +65,7 @@ export const zhChat = {
   exportFeatureComingSoon: '导出功能即将推出',
   sendMessageFailed: '发送消息失败',
   invalidFileType: '无效的文件类型',
-  fileTooLarge: '文件过大',
+  fileTooLarge: '文件超过 {max}MB 上限',
   fileUploadSuccess: '文件上传成功',
   fileUploadFailed: '文件上传失败',
   selectModel: '选择模型',
