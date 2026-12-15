@@ -225,6 +225,16 @@ export function useChatStream(options: UseChatStreamOptions) {
     return dialogArray
   }
 
+  /**
+   * 构建本次请求的对话数组。
+   * currentContent 是单条模式（contextCount=0）下实际发给后端的当前消息文本，
+   * 跟随的附件标记必须并进这段文本，否则 API 层只发 message 会把它们丢掉。
+   */
+  const buildRequestDialog = (snapshot: ChatMessage[], current: Pick<ChatMessage, 'content' | 'time'>) => {
+    const dialogArray = buildDialogArrayFromSnapshot(snapshot, current.content, current.time)
+    return { dialogArray, currentContent: dialogArray[dialogArray.length - 1].content }
+  }
+
   /** 当前消息是否是正在流式接收的那条 AI 消息。 */
   const isStreaming = (index: number) => {
     const message = messages[index]
@@ -252,11 +262,12 @@ export function useChatStream(options: UseChatStreamOptions) {
       const isImageModel = formData.selectedModelType === 2
 
       if (isImageModel) {
+        const { dialogArray, currentContent } = buildRequestDialog(contextSnapshot, userMessage)
         const aiResponse: any = await chatAPI.sendImageGeneration(
           formData.selectedModel,
-          userMessage.content,
+          currentContent,
           'single',
-          buildDialogArrayFromSnapshot(contextSnapshot, userMessage.content, userMessage.time),
+          dialogArray,
           formData.dialogTitle,
           DEFAULT_IMAGE_SIZE,
           formData.currentDialogId || 0,
@@ -346,15 +357,11 @@ export function useChatStream(options: UseChatStreamOptions) {
         startWaitingChoiceTimer()
 
         // 用发送前的快照构建上下文，避免异步过程中 messages 继续变化
-        const dialogArray = buildDialogArrayFromSnapshot(
-          contextSnapshot,
-          userMessage.content,
-          userMessage.time,
-        )
+        const { dialogArray, currentContent } = buildRequestDialog(contextSnapshot, userMessage)
 
         await chatAPI.sendChatStream(
           formData.selectedModel,
-          userMessage.content,
+          currentContent,
           (content, done, finishReason, response) => {
             if (response?.part) {
               mutateSessionMessages(requestSessionKey, (targetMessages) => {
@@ -451,15 +458,11 @@ export function useChatStream(options: UseChatStreamOptions) {
           })
         }
 
-        const dialogArray = buildDialogArrayFromSnapshot(
-          contextSnapshot,
-          userMessage.content,
-          userMessage.time,
-        )
+        const { dialogArray, currentContent } = buildRequestDialog(contextSnapshot, userMessage)
 
         const response: any = await chatAPI.sendChat(
           formData.selectedModel,
-          userMessage.content,
+          currentContent,
           formData.contextCount > 0 ? 'multi' : 'single',
           dialogArray,
           formData.dialogTitle,
@@ -625,11 +628,15 @@ export function useChatStream(options: UseChatStreamOptions) {
       try {
         isLoading.value = true
         const roleSetting = buildRoleSetting()
+        const { dialogArray, currentContent } = buildRequestDialog(contextSnapshot, {
+          content: processedMessage,
+          time: userMessage.time,
+        })
         const aiResponse: any = await chatAPI.sendImageGeneration(
           formData.selectedModel,
-          processedMessage,
+          currentContent,
           formData.contextCount > 0 ? 'multi' : 'single',
-          buildDialogArrayFromSnapshot(contextSnapshot, processedMessage, userMessage.time),
+          dialogArray,
           formData.dialogTitle,
           finalImageSize,
           formData.currentDialogId || 0,
