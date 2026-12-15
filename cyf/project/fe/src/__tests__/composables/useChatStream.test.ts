@@ -126,6 +126,61 @@ describe('useChatStream', () => {
     expect(dialog[0].parts).toEqual([{ type: 'image', url: 'https://x/a.png' }])
   })
 
+  describe('附件跟随后续对话', () => {
+    const withFiles: ChatMessage[] = [
+      { type: 'user', content: '看图\n[FILE_URL:https://x/a.png]\n[FILE_URL:https://x/b.txt]', time: '00:01' },
+      { type: 'ai', content: '回答1', time: '00:02' },
+      { type: 'user', content: '问题2', time: '00:03' },
+      { type: 'ai', content: '回答2', time: '00:04' },
+    ]
+
+    it('附件仍在上下文窗口内时不重复补', () => {
+      const stream = createStream(withFiles, createFormData({ contextCount: 5 }))
+      const dialog = stream.buildDialogArrayFromSnapshot(withFiles, '追问', '00:05')
+      expect(dialog[dialog.length - 1]).toEqual({ role: 'user', content: '追问', time: '00:05' })
+    })
+
+    it('附件随窗口滑出后补到当前消息', () => {
+      const stream = createStream(withFiles, createFormData({ contextCount: 2 }))
+      const dialog = stream.buildDialogArrayFromSnapshot(withFiles, '追问', '00:05')
+      expect(dialog[dialog.length - 1]).toEqual({
+        role: 'user',
+        content: '追问\n[FILE_URL:https://x/a.png]\n[FILE_URL:https://x/b.txt]',
+        time: '00:05',
+      })
+    })
+
+    it('contextCount 为 0 时附件仍随当前消息发送', () => {
+      const stream = createStream(withFiles, createFormData({ contextCount: 0 }))
+      const dialog = stream.buildDialogArrayFromSnapshot(withFiles, '追问', '00:05')
+      expect(dialog).toEqual([
+        {
+          role: 'user',
+          content: '追问\n[FILE_URL:https://x/a.png]\n[FILE_URL:https://x/b.txt]',
+          time: '00:05',
+        },
+      ])
+    })
+
+    it('当前消息已带同一附件时不重复', () => {
+      const stream = createStream(withFiles, createFormData({ contextCount: 0 }))
+      const dialog = stream.buildDialogArrayFromSnapshot(withFiles, '追问\n[FILE_URL:https://x/a.png]', '00:05')
+      expect(dialog[dialog.length - 1].content).toBe('追问\n[FILE_URL:https://x/a.png]\n[FILE_URL:https://x/b.txt]')
+    })
+
+    it('只跟随最近一次带附件的用户消息', () => {
+      const messages: ChatMessage[] = [
+        { type: 'user', content: '旧附件\n[FILE_URL:https://x/old.png]', time: '00:01' },
+        { type: 'ai', content: '回答1', time: '00:02' },
+        { type: 'user', content: '新附件\n[FILE_URL:https://x/new.png]', time: '00:03' },
+        { type: 'ai', content: '回答2', time: '00:04' },
+      ]
+      const stream = createStream(messages, createFormData({ contextCount: 0 }))
+      const dialog = stream.buildDialogArrayFromSnapshot(messages, '追问', '00:05')
+      expect(dialog[dialog.length - 1].content).toBe('追问\n[FILE_URL:https://x/new.png]')
+    })
+  })
+
   it('isStreaming 只对最后一条 AI 消息且加载中返回 true', () => {
     const messages: ChatMessage[] = [
       { type: 'user', content: 'hi', time: '00:00' },

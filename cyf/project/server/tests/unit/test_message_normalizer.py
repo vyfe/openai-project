@@ -9,9 +9,11 @@
 - 模型类型缓存查询
 """
 
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
+from flask import Flask
 
 from service.message_normalizer import (
     PART_TEXT,
@@ -33,6 +35,7 @@ from service.message_normalizer import (
     convert_dialog_for_multimodal,
     get_model_type_from_cache,
     is_multimodal_model,
+    process_file_for_multimodal,
 )
 
 
@@ -526,6 +529,86 @@ class TestIsMultimodalModel:
     def test_image_model_returns_false(self):
         with patch("service.message_normalizer.get_model_type_from_cache", return_value=2):
             assert is_multimodal_model("dall-e-3") is False
+
+
+# ============================================================================
+# process_file_for_multimodal — 本机附件直读
+# ============================================================================
+
+class TestProcessFileForMultimodal:
+    """本服务自己的 /download/<文件名> 直接读 upload_dir，不回源下载；其余情况回退 HTTP。"""
+
+    API_HOST = "https://api.chat-h.cc"
+
+    @staticmethod
+    def _write_upload(test_settings, filename, content):
+        os.makedirs(test_settings.upload_dir, exist_ok=True)
+        with open(os.path.join(test_settings.upload_dir, filename), "wb") as fh:
+            fh.write(content)
+
+    @staticmethod
+    def _http_response(content=b"remote"):
+        return MagicMock(status_code=200, content=content, headers={"Content-Type": "text/plain"})
+
+    def _run(self, url, http_response=None):
+        """在 api.chat-h.cc 的请求上下文里处理附件，返回 (结果, requests.get mock)。"""
+        flask_app = Flask(__name__)
+        with flask_app.test_request_context("/never_guess_my_usage/split", base_url=self.API_HOST), \
+             patch("service.message_normalizer.requests.get", return_value=http_response) as mock_get:
+            result = process_file_for_multimodal(url)
+        return result, mock_get
+
+    def test_local_text_file_skips_http(self, test_settings):
+        self._write_upload(test_settings, "1700000000.1-note.txt", "本地内容".encode("utf-8"))
+
+        result, mock_get = self._run(f"{self.API_HOST}/download/1700000000.1-note.txt")
+
+        mock_get.assert_not_called()
+        assert result.kind == "text"
+        assert result.data == "本地内容"
+
+    def test_local_image_returns_data_url(self, test_settings):
+        self._write_upload(test_settings, "1700000000.2-pic.png", b"\x89PNG\r\n\x1a\n")
+
+        result, mock_get = self._run(f"{self.API_HOST}/download/1700000000.2-pic.png")
+
+        mock_get.assert_not_called()
+        assert result.kind == "image"
+        assert result.data.startswith("data:image/png;base64,")
+
+    def test_percent_encoded_filename_is_decoded(self, test_settings):
+        self._write_upload(test_settings, "1700000000.3-中文.txt", "编码".encode("utf-8"))
+
+        result, mock_get = self._run(f"{self.API_HOST}/download/1700000000.3-%E4%B8%AD%E6%96%87.txt")
+
+        mock_get.assert_not_called()
+        assert result.data == "编码"
+
+    def test_foreign_host_falls_back_to_http(self, test_settings):
+        self._write_upload(test_settings, "1700000000.1-note.txt", "本地内容".encode("utf-8"))
+
+        result, mock_get = self._run("https://evil.example.com/download/1700000000.1-note.txt", self._http_response())
+
+        mock_get.assert_called_once()
+        assert result.data == "remote"
+
+    def test_path_traversal_falls_back_to_http(self, test_settings):
+        result, mock_get = self._run(f"{self.API_HOST}/download/../conf.ini", self._http_response())
+
+        mock_get.assert_called_once()
+        assert result.data == "remote"
+
+    def test_missing_local_file_falls_back_to_http(self, test_settings):
+        result, mock_get = self._run(f"{self.API_HOST}/download/1700000000.9-absent.txt", self._http_response())
+
+        mock_get.assert_called_once()
+        assert result.data == "remote"
+
+    def test_non_download_path_falls_back_to_http(self, test_settings):
+        result, mock_get = self._run(f"{self.API_HOST}/assets/1700000000.1-note.txt", self._http_response())
+
+        mock_get.assert_called_once()
+        assert result.data == "remote"
 
 
 # ============================================================================

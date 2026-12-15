@@ -18,19 +18,30 @@ export function getCurrentDateTime(): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`
 }
 
+/** 提取 [FILE_URL:...] 标记里的附件地址（已归一化）。 */
+export function extractFileMarkerUrls(content: string): string[] {
+  if (!content) return []
+
+  const urls: string[] = []
+  const regex = /\[FILE_URL:([^\]]+)\]/g
+  let match: RegExpExecArray | null
+  while ((match = regex.exec(content)) !== null) {
+    urls.push(normalizeFileUrl(match[1]))
+  }
+  return urls
+}
+
 /** 从消息内容中提取文件 URL 列表（兼容新旧格式）。 */
 export function extractFileUrls(content: string): string[] {
   if (!content) return []
 
-  const urls: string[] = []
-  const patterns = [
-    { regex: /\[FILE_URL:(https?:\/\/[^\]]+)\]/g }, // 新格式: [FILE_URL:http://xxx]
-    { regex: /\[FILE_URL:((?!https?:\/\/)[^\]]+)\]/g }, // 新格式相对路径
-    { regex: /文件已上传:\s*(https?:\/\/[^\s]+)/g }, // 旧格式绝对地址
-    { regex: /文件已上传:\s*((?!https?:\/\/)[^\s]+)/g }, // 旧格式相对路径
+  const urls = extractFileMarkerUrls(content)
+  const legacyPatterns = [
+    /文件已上传:\s*(https?:\/\/[^\s]+)/g, // 旧格式绝对地址
+    /文件已上传:\s*((?!https?:\/\/)[^\s]+)/g, // 旧格式相对路径
   ]
 
-  patterns.forEach(({ regex }) => {
+  legacyPatterns.forEach((regex) => {
     let match: RegExpExecArray | null
     while ((match = regex.exec(content)) !== null) {
       urls.push(normalizeFileUrl(match[1]))

@@ -235,8 +235,6 @@
       :enabled-tools="formData.enabledTools"
       @send-message="handleSendMessage"
       @update:enabled-tools="formData.enabledTools = $event"
-      @file-change="handleFileChange"
-      @clear-file="clearFile"
       @stop-stream="handleStopStream"
     />
 
@@ -356,8 +354,6 @@ const sessionWaitingShown = ref<Record<string, boolean>>({})
 
 const isLoading = ref(false)
 const inputMessage = ref('')
-const uploadRef = ref()
-const uploadedFile = ref<File | null>(null)
 const handoffLoading = ref(false)
 const CONTEXT_HANDOFF_THRESHOLD = 100000
 
@@ -635,24 +631,6 @@ const checkIsMobile = () => {
 const openImagePreview = (url: string) => {
   previewImageUrl.value = url
   showImagePreview.value = true
-}
-
-const handleFileChange = (file: any) => {
-  try {
-    if (file) {
-      uploadedFile.value = file
-    }
-  } catch (error: any) {
-    console.error('处理文件变更错误:', error)
-    ElMessage.error('处理文件失败')
-  }
-}
-
-const clearFile = () => {
-  uploadedFile.value = null
-  if (uploadRef.value) {
-    uploadRef.value.clearFiles()
-  }
 }
 
 // ===== 拆出的 composables =====

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  extractFileMarkerUrls,
   extractFileUrls,
   getCopyText,
   getTextContent,
@@ -16,6 +17,14 @@ describe('聊天消息工具函数', () => {
       '正文 [FILE_URL:https://cdn.example.com/a.pdf] 和 文件已上传: https://cdn.example.com/b.png',
     )
     expect(urls).toEqual(['https://cdn.example.com/a.pdf', 'https://cdn.example.com/b.png'])
+  })
+
+  it('只提取 [FILE_URL:...] 标记里的多个附件', () => {
+    const urls = extractFileMarkerUrls(
+      '正文 [FILE_URL:https://cdn.example.com/a.pdf]\n[FILE_URL:https://cdn.example.com/b.png] 和 文件已上传: https://cdn.example.com/c.png',
+    )
+    expect(urls).toEqual(['https://cdn.example.com/a.pdf', 'https://cdn.example.com/b.png'])
+    expect(extractFileMarkerUrls('')).toEqual([])
   })
 
   it('忽略空内容与无标记内容', () => {

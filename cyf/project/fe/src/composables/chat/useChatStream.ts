@@ -6,6 +6,7 @@ import { chatAPI } from '@/services/api'
 import { normalizeFileUrl } from '@/services/backendUrl'
 import type { FormData } from '@/utils/main'
 import {
+  extractFileMarkerUrls,
   extractFileUrls,
   getCurrentDateTime,
   getCurrentTime,
@@ -14,6 +15,9 @@ import {
 } from './messageUtils'
 import type { TranslateFn } from './useChatMessageActions'
 import type { ChatMessage, ChatStreamOptions, DialogMessage, RoleSetting } from './types'
+
+/** 图片模型未在消息里带 [IMAGE_SIZE:...] 时的默认尺寸。 */
+const DEFAULT_IMAGE_SIZE = '1024x1024'
 
 interface UseChatStreamOptions {
   messages: ChatMessage[]
@@ -157,6 +161,31 @@ export function useChatStream(options: UseChatStreamOptions) {
     })
   }
 
+  /**
+   * 最近一次带附件的用户消息里、已不在本次请求中的附件标记。
+   * 附件随对话滑动窗口掉出上下文后，补到当前消息上，保证后续对话仍能读到文件。
+   */
+  const collectCarriedAttachmentMarkers = (
+    snapshot: ChatMessage[],
+    included: ChatMessage[],
+    currentMessage: string,
+  ): string[] => {
+    const present = new Set<string>()
+    for (const msg of included) {
+      extractFileMarkerUrls(msg.content).forEach((url) => present.add(url))
+    }
+    extractFileMarkerUrls(currentMessage).forEach((url) => present.add(url))
+
+    for (let i = snapshot.length - 1; i >= 0; i--) {
+      const msg = snapshot[i]
+      if (msg.type !== 'user') continue
+      const urls = extractFileMarkerUrls(msg.content)
+      if (urls.length === 0) continue
+      return urls.filter((url) => !present.has(url)).map((url) => `[FILE_URL:${url}]`)
+    }
+    return []
+  }
+
   /** 从消息快照构建后端对话数组。 */
   const buildDialogArrayFromSnapshot = (
     snapshot: ChatMessage[],
@@ -170,17 +199,12 @@ export function useChatStream(options: UseChatStreamOptions) {
       dialogArray.push({ role: 'system', content: formData.systemPrompt.trim() })
     }
 
-    if (formData.contextCount === 0) {
-      dialogArray.push({ role: 'user', content: currentMessage, time: currentTime || getCurrentDateTime() })
-      return dialogArray
-    }
-
     const validMessages = snapshot.filter(
       (msg) =>
         (msg.type === 'user' || msg.type === 'ai') &&
         msg.content !== welcomeMessage,
     )
-    const messagesToInclude = validMessages.slice(-formData.contextCount)
+    const messagesToInclude = formData.contextCount === 0 ? [] : validMessages.slice(-formData.contextCount)
 
     for (const msg of messagesToInclude) {
       const dialogMsg: DialogMessage = {
@@ -195,7 +219,9 @@ export function useChatStream(options: UseChatStreamOptions) {
       dialogArray.push(dialogMsg)
     }
 
-    dialogArray.push({ role: 'user', content: currentMessage, time: currentTime || getCurrentDateTime() })
+    const carriedMarkers = collectCarriedAttachmentMarkers(snapshot, messagesToInclude, currentMessage)
+    const content = carriedMarkers.length > 0 ? `${currentMessage}\n${carriedMarkers.join('\n')}` : currentMessage
+    dialogArray.push({ role: 'user', content, time: currentTime || getCurrentDateTime() })
     return dialogArray
   }
 
@@ -215,7 +241,7 @@ export function useChatStream(options: UseChatStreamOptions) {
     contextSnapshot: ChatMessage[],
     requestOptions: ChatStreamOptions = {},
   ) => {
-    const { isRetry = false, originalIndex, isContinue = false, imageSize = '1024x1024' } = requestOptions
+    const { isRetry = false, originalIndex, isContinue = false } = requestOptions
     let wasUserAborted = false
     const requestSessionKey = getSessionKey()
     const roleSetting = buildRoleSetting()
@@ -232,7 +258,7 @@ export function useChatStream(options: UseChatStreamOptions) {
           'single',
           buildDialogArrayFromSnapshot(contextSnapshot, userMessage.content, userMessage.time),
           formData.dialogTitle,
-          imageSize,
+          DEFAULT_IMAGE_SIZE,
           formData.currentDialogId || 0,
           formData.enhancedRoleEnabled ? formData.systemPromptId : undefined,
           roleSetting,
@@ -528,7 +554,7 @@ export function useChatStream(options: UseChatStreamOptions) {
   }
 
   // InputArea 的发送事件
-  const handleSendMessage = async (message: string, file?: File, imageSize?: string) => {
+  const handleSendMessage = async (message: string) => {
     if (!message.trim()) return
     if (!formData.selectedModel) {
       ElMessage.warning('请先选择一个模型')
@@ -537,7 +563,7 @@ export function useChatStream(options: UseChatStreamOptions) {
     const isImageModel = formData.selectedModelType === 2
 
     let processedMessage = message
-    let finalImageSize = imageSize || '1024x1024'
+    let finalImageSize = DEFAULT_IMAGE_SIZE
 
     // 把上一条 AI 消息里的附件 URL 带进本次请求
     let lastAiMessageIndex = -1
@@ -582,7 +608,6 @@ export function useChatStream(options: UseChatStreamOptions) {
       type: 'user',
       content: processedMessage,
       time: getCurrentDateTime(),
-      file: file || undefined,
     }
 
     const contextSnapshot = [...messages]
@@ -668,7 +693,7 @@ export function useChatStream(options: UseChatStreamOptions) {
         onRefreshHistory()
       }
     } else {
-      await callApi(userMessage, contextSnapshot, { imageSize: finalImageSize })
+      await callApi(userMessage, contextSnapshot)
     }
   }
 

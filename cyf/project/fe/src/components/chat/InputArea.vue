@@ -3,12 +3,18 @@
     <div class="input-container">
       <!-- 文件预览区域 -->
       <div v-if="displayFiles.length > 0" class="file-preview-area">
-        <div v-for="file in displayFiles" :key="file.source + ':' + file.url" class="file-preview-tag">
+        <div
+          v-for="file in displayFiles"
+          :key="file.key"
+          :class="['file-preview-tag', { 'is-uploading': file.status === 'pending' || file.status === 'uploading', 'is-error': file.status === 'error' }]"
+          :title="file.error || file.name"
+        >
           <!-- 图片预览 -->
-          <img v-if="file.isImage" :src="file.url" class="file-preview-thumb" alt="preview" />
-          <!-- 非图片文件图标 -->
+          <img v-if="file.isImage && file.url" :src="file.url" class="file-preview-thumb" alt="preview" />
+          <!-- 非图片文件图标：上传中显示加载动画 -->
           <div v-else class="file-preview-icon">
-            <el-icon><Document /></el-icon>
+            <el-icon v-if="file.status === 'pending' || file.status === 'uploading'" class="is-loading"><Loading /></el-icon>
+            <el-icon v-else><Document /></el-icon>
           </div>
           <!-- 文件名 -->
           <span class="file-preview-name">{{ file.name }}</span>
@@ -53,14 +59,15 @@
               </template>
               <div class="upload-popover-content">
                 <div class="upload-popover-header">
-                  <span>{{ t('chat.uploadFile') }}</span>
-                  <el-button v-if="uploadedFile" type="danger" size="small" text @click="clearFile">{{ t('chat.clear') }}</el-button>
+                  <span>{{ t('chat.uploadFile') }}<template v-if="attachments.length > 0">（{{ attachments.length }}/{{ MAX_ATTACHMENTS }}）</template></span>
+                  <el-button v-if="attachments.length > 0" type="danger" size="small" text @click="clearFiles">{{ t('chat.clear') }}</el-button>
                 </div>
-                <el-upload ref="uploadRef" drag :auto-upload="false" :on-change="handleFileChange"
+                <el-upload ref="uploadRef" drag multiple :auto-upload="false" :show-file-list="false" :on-change="handleFileChange"
                   accept=".txt,.pdf,.png,.jpg,.jpeg,.gif,.ppt,.pptx,.md,.markdown">
                   <el-icon><upload-filled /></el-icon>
                   <div class="el-upload__text">{{ t('chat.dragDropOrClickUpload') }}</div>
                 </el-upload>
+                <div class="upload-popover-hint">{{ t('chat.uploadMultipleHint', { max: MAX_ATTACHMENTS }) }}</div>
               </div>
             </el-popover>
 
@@ -93,7 +100,7 @@
               type="success"
               class="send-message-btn"
               :icon="Position"
-              :disabled="(!inputMessage.trim() && uploadedFiles.length === 0 && pastedFiles.length === 0) || isLoading"
+              :disabled="(!inputMessage.trim() && readyAttachments.length === 0 && pastedFiles.length === 0) || isLoading || isUploading"
               @click="sendMessage"
             >
               {{ t('chat.send') }}
@@ -116,21 +123,48 @@ import {
   Document,
   Close,
   CircleClose,
-  Search
+  Search,
+  Loading
 } from '@element-plus/icons-vue'
 import { fileAPI } from '@/services/api'
 import { normalizeFileUrl } from '@/services/backendUrl'
 import { Props, FileUploadResponse } from '@/components/chat/types'
 
-// 提取的文件接口
+// 上传队列里的单个附件
+type AttachmentStatus = 'pending' | 'uploading' | 'success' | 'error'
+
+interface Attachment {
+  id: string
+  dedupeKey: string
+  name: string
+  url: string
+  isImage: boolean
+  status: AttachmentStatus
+  error: string
+  raw: File
+}
+
+// 从输入框粘贴的 [FILE_URL:...] 标记还原出的附件
 interface ExtractedFile {
   url: string
   name: string
   isImage: boolean
-  source: 'uploaded' | 'pasted'
-  rawMarker?: string
-  rawUrl?: string
 }
+
+// 预览区统一展示的条目
+interface DisplayFile {
+  key: string
+  name: string
+  url: string
+  isImage: boolean
+  status: AttachmentStatus
+  error: string
+  attachment?: Attachment
+  pasted?: ExtractedFile
+}
+
+const MAX_ATTACHMENTS = 20
+const MAX_CONCURRENT_UPLOADS = 3
 
 const props = withDefaults(defineProps<Props>(), {
   sendPreference: 'enter',
@@ -155,10 +189,8 @@ const props = withDefaults(defineProps<Props>(), {
 // 定义 emits
 interface Emits {
   'update:modelValue': [value: string]
-  'send-message': [message: string, file?: File, imageSize?: string]  // 添加图片尺寸参数
+  'send-message': [message: string]
   'update:enabled-tools': [value: string[]]
-  'file-change': [file: any]
-  'clear-file': []
   'stop-stream': []
 }
 
@@ -185,25 +217,48 @@ const inputMessage = computed({
   set: (value) => emit('update:modelValue', value)
 })
 
-const uploadedFile = ref<File | null>(null)
 const showUploadPopover = ref(false)
 const uploadRef = ref()
 const selectedImageSize = ref('1024x1024') // 默认尺寸
 const isNormalizingInput = ref(false)
 
-// 已上传的文件列表
-const uploadedFiles = ref<ExtractedFile[]>([])
+// 上传队列：逐个文件走 /download 接口，限制并发，避免一次性打满后端
+const attachments = ref<Attachment[]>([])
 const pastedFiles = ref<ExtractedFile[]>([])
+let activeUploads = 0
 
-const displayFiles = computed(() => {
-  const merged = [...uploadedFiles.value, ...pastedFiles.value]
+const readyAttachments = computed(() => attachments.value.filter(item => item.status === 'success'))
+const isUploading = computed(() => attachments.value.some(item => item.status === 'pending' || item.status === 'uploading'))
+
+const displayFiles = computed<DisplayFile[]>(() => {
   const seen = new Set<string>()
-  return merged.filter((file) => {
-    const key = `${file.source}:${file.url}`
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
+  const result: DisplayFile[] = []
+  for (const item of attachments.value) {
+    result.push({
+      key: `attachment:${item.id}`,
+      name: item.name,
+      url: item.url,
+      isImage: item.isImage,
+      status: item.status,
+      error: item.error,
+      attachment: item,
+    })
+    if (item.url) seen.add(item.url)
+  }
+  for (const file of pastedFiles.value) {
+    if (seen.has(file.url)) continue
+    seen.add(file.url)
+    result.push({
+      key: `pasted:${file.url}`,
+      name: file.name,
+      url: file.url,
+      isImage: file.isImage,
+      status: 'success',
+      error: '',
+      pasted: file,
+    })
+  }
+  return result
 })
 
 // 计算属性：判断是否为图片模型（仅图片生成类，type=2）
@@ -263,16 +318,22 @@ onUnmounted(() => {
 
 // 方法
 const sendMessage = () => {
-  if (!inputMessage.value.trim() && uploadedFiles.value.length === 0 && pastedFiles.value.length === 0) return
+  const ready = readyAttachments.value
+  if (!inputMessage.value.trim() && ready.length === 0 && pastedFiles.value.length === 0) return
 
   if (!props.selectedModel) {
     ElMessage.warning('请先选择一个模型')
     return
   }
 
-  if (!canUploadAttachment.value && (uploadedFiles.value.length > 0 || pastedFiles.value.length > 0 || uploadedFile.value)) {
+  if (isUploading.value) {
+    ElMessage.warning(t('chat.uploadInProgress'))
+    return
+  }
+
+  if (!canUploadAttachment.value && (attachments.value.length > 0 || pastedFiles.value.length > 0)) {
     ElMessage.warning('当前模型不支持附件上传')
-    clearFile()
+    clearFiles()
     pastedFiles.value = []
     return
   }
@@ -280,17 +341,15 @@ const sendMessage = () => {
   // 构建要发送的消息
   let messageToSend = inputMessage.value
 
-  // 如果有已上传的文件，将文件URL转换为标记并追加到消息
-  if (uploadedFiles.value.length > 0 || pastedFiles.value.length > 0) {
-    const existingUrls = new Set(
-      extractFileMarkers(messageToSend).map(marker => normalizeFileUrl(marker.rawUrl))
-    )
-    const allFiles = [...uploadedFiles.value, ...pastedFiles.value]
-    const fileMarkers = allFiles
-      .filter(file => !existingUrls.has(file.url))
-      .map(file => `\n[FILE_URL:${file.url}]`)
-    messageToSend = messageToSend + fileMarkers.join('')
-  }
+  // 把已上传文件和粘贴的标记转换为 [FILE_URL:...] 追加到消息，已有的不重复追加
+  const existingUrls = new Set(
+    extractFileMarkers(messageToSend).map(marker => normalizeFileUrl(marker.rawUrl))
+  )
+  const allFiles = [...ready, ...pastedFiles.value]
+  const fileMarkers = allFiles
+    .filter(file => !existingUrls.has(file.url))
+    .map(file => `\n[FILE_URL:${file.url}]`)
+  messageToSend = messageToSend + fileMarkers.join('')
 
   // 如果是图片模型，添加尺寸信息到消息中
   if (isImageModel.value) {
@@ -298,19 +357,18 @@ const sendMessage = () => {
     messageToSend = `${messageToSend}\n[IMAGE_SIZE:${selectedImageSize.value}]`
   }
 
-  emit('send-message', messageToSend, uploadedFile.value || undefined)
+  const failedCount = attachments.value.filter(item => item.status === 'error').length
+  if (failedCount > 0) {
+    ElMessage.warning(t('chat.someFilesFailed', { count: failedCount }))
+  }
+
+  emit('send-message', messageToSend)
 
   // 清空输入框和文件
   inputMessage.value = ''
-  uploadedFiles.value = []
+  attachments.value = []
   pastedFiles.value = []
-  if (uploadedFile.value) {
-    uploadedFile.value = null
-    emit('clear-file')
-    if (uploadRef.value) {
-      uploadRef.value.clearFiles()
-    }
-  }
+  uploadRef.value?.clearFiles()
 }
 
 const handleKeydown = (event: KeyboardEvent) => {
@@ -331,93 +389,97 @@ const handleKeydown = (event: KeyboardEvent) => {
   }
 }
 
-const handleFileChange = async (file: any) => {
+const resolveUploadError = (error: any): string => {
+  if (error?.response?.data?.msg) return error.response.data.msg
+  if (error?.response?.data?.content) return error.response.data.content
+  if (typeof error === 'string') return error
+  if (error?.msg) return error.msg
+  return error?.message || t('chat.fileUploadFailed')
+}
+
+// MD 文件转成 TXT 上传，兼容上游对 .md 的处理
+const toUploadFile = async (raw: File): Promise<File> => {
+  if (raw.type !== 'text/markdown' && !/\.md$/i.test(raw.name)) return raw
+  if (typeof raw.text !== 'function') {
+    throw new Error('无法读取文件内容')
+  }
+  const txtFileName = raw.name.replace(/\.md$/i, '.txt')
+  ElMessage.info(t('chat.markdownConverted', { name: txtFileName }))
+  return new File([await raw.text()], txtFileName, { type: 'text/plain' })
+}
+
+const uploadAttachment = async (item: Attachment) => {
   try {
-    // 检查文件对象是否有效
-    if (!file) {
-      throw new Error('未选择文件')
-    }
-    
-    // 检查是否为MD文件，如果是则重命名为TXT文件
-    let fileToUpload = file.raw || file; // 兼容不同的文件对象格式
-    
-    // 确保文件对象有必要的属性
-    if (!fileToUpload) {
-      throw new Error('文件对象无效')
-    }
-    
-    // 检查文件类型和扩展名
-    const fileType = fileToUpload.type || '';
-    const fileName = file.name || fileToUpload.name || '';
-    
-    if (fileType === 'text/markdown' || fileName.toLowerCase().endsWith('.md')) {
-      // 确保文件有text方法
-      if (typeof fileToUpload.text !== 'function') {
-        throw new Error('无法读取文件内容')
-      }
-      
-      // 读取MD文件内容并创建新的TXT文件
-      const textContent = await fileToUpload.text();
-      const txtFileName = fileName.replace(/\.md$/, '.txt');
-      fileToUpload = new File([textContent], txtFileName, { type: 'text/plain' });
-      ElMessage.info(`MD文件已转换为TXT格式: ${txtFileName}`)
-    }
-
-    // 上传文件到服务器
+    const fileToUpload = await toUploadFile(item.raw)
     const response: FileUploadResponse = await fileAPI.upload(fileToUpload)
-    // 类型检查以处理可能未定义的content字段
-    if (response && typeof response === 'object' && 'content' in response && response.content) {
-      // 文件上传成功，将URL添加到已上传文件列表
-      uploadedFile.value = fileToUpload
-      const fullUrl = normalizeFileUrl(response.content)
-      // 添加到已上传文件列表（不在输入框中插入标记）
-      uploadedFiles.value.push({
-        url: fullUrl,
-        name: fileToUpload.name || fileName,
-        isImage: isImageUrl(fullUrl),
-        source: 'uploaded'
-      })
-      ElMessage.success(`文件 "${fileToUpload.name || fileName}" 已上传`)
-
-      emit('file-change', fileToUpload)
-    } else {
-      // 如果response没有content字段或content为空，抛出错误
-      const errorMsg = response && typeof response === 'object' && 'msg' in response && response.msg
-        ? response.msg
-        : '文件上传失败或服务器响应格式错误';
-      throw new Error(errorMsg)
+    if (!response || typeof response !== 'object' || !response.content) {
+      throw new Error(response?.msg || t('chat.fileUploadFailed'))
     }
+    item.url = normalizeFileUrl(response.content)
+    item.name = fileToUpload.name
+    item.isImage = isImageUrl(item.url)
+    item.status = 'success'
   } catch (error: any) {
     console.error('文件上传错误:', error)
-    let errorMessage =  t('chat.fileUploadFailed')
-    if (error.response?.data?.msg) {
-      errorMessage = error.response.data.msg
-    } else if (error?.response?.data?.content) {
-      errorMessage = error.response.data.content
-    } else if (typeof error === 'object' && error.msg) {
-      errorMessage = error.msg
-    } else if (typeof error === 'string') {
-      errorMessage = error
-    } else if (error.message) {
-      errorMessage = error.message
-    }
-    ElMessage.error(errorMessage)
+    item.status = 'error'
+    item.error = resolveUploadError(error)
+    ElMessage.error(`${item.name}: ${item.error}`)
   }
 }
 
-const clearFile = () => {
-  uploadedFile.value = null
-  uploadedFiles.value = []
-  emit('clear-file')
-  if (uploadRef.value) {
-    uploadRef.value.clearFiles()
+// el-upload 在 multiple 下会对每个文件各触发一次 on-change，这里入队后按并发上限调度
+const pumpUploadQueue = () => {
+  while (activeUploads < MAX_CONCURRENT_UPLOADS) {
+    const next = attachments.value.find(item => item.status === 'pending')
+    if (!next) return
+    next.status = 'uploading'
+    activeUploads += 1
+    uploadAttachment(next).finally(() => {
+      activeUploads -= 1
+      pumpUploadQueue()
+    })
   }
+}
+
+const handleFileChange = (file: any) => {
+  const raw: File | undefined = file?.raw || file
+  if (!raw || typeof raw.name !== 'string') {
+    ElMessage.error(t('chat.fileUploadFailed'))
+    return
+  }
+
+  const dedupeKey = `${raw.name}|${raw.size}|${raw.lastModified}`
+  if (attachments.value.some(item => item.dedupeKey === dedupeKey && item.status !== 'error')) {
+    ElMessage.warning(t('chat.fileDuplicate', { name: raw.name }))
+    return
+  }
+  if (attachments.value.length >= MAX_ATTACHMENTS) {
+    ElMessage.warning(t('chat.tooManyFiles', { max: MAX_ATTACHMENTS }))
+    return
+  }
+
+  attachments.value.push({
+    id: String(file?.uid ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`),
+    dedupeKey,
+    name: raw.name,
+    url: '',
+    isImage: false,
+    status: 'pending',
+    error: '',
+    raw,
+  })
+  pumpUploadQueue()
+}
+
+const clearFiles = () => {
+  attachments.value = []
+  uploadRef.value?.clearFiles()
 }
 
 watch(canUploadAttachment, (allowNet) => {
   if (allowNet) return
   showUploadPopover.value = false
-  clearFile()
+  clearFiles()
   pastedFiles.value = []
 })
 
@@ -427,17 +489,13 @@ const isImageUrl = (url: string): boolean => {
 }
 
 // 删除文件
-const removeFile = (fileToRemove: ExtractedFile) => {
-  if (fileToRemove.source === 'pasted') {
-    const index = pastedFiles.value.findIndex(f => f.url === fileToRemove.url)
-    if (index !== -1) {
-      pastedFiles.value.splice(index, 1)
-    }
+const removeFile = (fileToRemove: DisplayFile) => {
+  if (fileToRemove.pasted) {
+    pastedFiles.value = pastedFiles.value.filter(file => file.url !== fileToRemove.pasted!.url)
     return
   }
-  const index = uploadedFiles.value.findIndex(f => f.url === fileToRemove.url)
-  if (index !== -1) {
-    uploadedFiles.value.splice(index, 1)
+  if (fileToRemove.attachment) {
+    attachments.value = attachments.value.filter(item => item.id !== fileToRemove.attachment!.id)
   }
 }
 
@@ -465,7 +523,7 @@ const stripFileMarkersFromMessage = (content: string) => {
   return content.replace(/\[FILE_URL:[^\]]+\]/g, '').replace(/\n{3,}/g, '\n\n')
 }
 
-const addPastedFilesFromMarkers = (markers: Array<{ rawMarker: string; rawUrl: string }>) => {
+const addPastedFilesFromMarkers = (markers: Array<{ rawUrl: string }>) => {
   if (markers.length === 0) return
   const existing = new Set(pastedFiles.value.map(file => file.url))
   const next = [...pastedFiles.value]
@@ -476,9 +534,6 @@ const addPastedFilesFromMarkers = (markers: Array<{ rawMarker: string; rawUrl: s
       url: normalizedUrl,
       name: getFileNameFromUrl(normalizedUrl),
       isImage: isImageUrl(normalizedUrl),
-      source: 'pasted',
-      rawMarker: marker.rawMarker,
-      rawUrl: marker.rawUrl
     })
     existing.add(normalizedUrl)
   }
@@ -516,5 +571,21 @@ watch(() => inputMessage.value, (value) => {
   color: var(--text-secondary, #909399);
   font-size: 12px;
   line-height: 1.4;
+}
+
+.upload-popover-hint {
+  margin-top: 8px;
+  color: var(--text-secondary, #909399);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.file-preview-tag.is-uploading {
+  opacity: 0.7;
+}
+
+.file-preview-tag.is-error,
+body.dark-theme .file-preview-tag.is-error {
+  border-color: rgba(239, 68, 68, 0.75);
 }
 </style>

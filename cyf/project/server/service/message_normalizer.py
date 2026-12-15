@@ -6,10 +6,12 @@
 
 import base64
 import logging
+import mimetypes
+import os
 import re
 import time
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlparse
 
 import requests
 
@@ -22,6 +24,9 @@ PART_ERROR = "error"
 
 # 匹配文本中的 [FILE_URL:<url>] 标记
 FILE_URL_MARKER_RE = re.compile(r"\[FILE_URL:(https?://[^\]]+)\]")
+
+# 附件下载入口的 URL 路径前缀（与 Nginx `/download/` → upload_dir 的映射一致）
+LOCAL_DOWNLOAD_PREFIX = "/download/"
 
 
 def build_text_part(text: str) -> Dict[str, Any]:
@@ -159,6 +164,48 @@ def _classify_file(url: str, content_type: str) -> str:
     return "unsupported"
 
 
+def _is_own_host(hostname: str) -> bool:
+    """附件 URL 的主机是否为当前服务自身，避免把外站的 /download/ 路径误当成本机附件。"""
+    hosts = {"localhost", "127.0.0.1", "::1"}
+    try:
+        from flask import has_request_context, request
+
+        if has_request_context():
+            hosts.add(urlparse(f"//{request.host}").hostname or "")
+    except Exception:
+        pass
+    return hostname.lower() in hosts
+
+
+def _read_local_upload(url: str) -> Optional[Tuple[bytes, str]]:
+    """[FILE_URL:.../download/<文件名>] 指向本机上传目录时直接读盘，返回 (内容, Content-Type)。
+
+    多文件 + 多轮对话会在每一轮重新内联全部附件，回源下载会重复走一遍 Nginx/TLS。
+    主机不是当前服务、路径不匹配、文件不在本机或读取失败时返回 None，由调用方回退到 HTTP 下载。
+    """
+    try:
+        from conf.runtime import runtime_state
+
+        upload_dir = runtime_state.settings.upload_dir
+        parsed = urlparse(url)
+        if not upload_dir or not parsed.hostname or not _is_own_host(parsed.hostname):
+            return None
+        path = unquote(parsed.path)
+        if not path.startswith(LOCAL_DOWNLOAD_PREFIX):
+            return None
+        filename = path[len(LOCAL_DOWNLOAD_PREFIX):]
+        # 只允许上传目录下的顶层文件，拒绝任何路径分隔符，避免越出 upload_dir
+        if not filename or filename in (".", "..") or "/" in filename or "\\" in filename:
+            return None
+        file_path = os.path.join(upload_dir, filename)
+        if not os.path.isfile(file_path):
+            return None
+        with open(file_path, "rb") as fh:
+            return fh.read(), mimetypes.guess_type(filename)[0] or ""
+    except Exception:
+        return None
+
+
 def process_file_for_multimodal(
     url: str, logger: Optional[logging.Logger] = None, timeout: int = 30
 ) -> Optional[_FileResult]:
@@ -169,16 +216,20 @@ def process_file_for_multimodal(
     - 不支持的格式：返回 None，保留原始 [FILE_URL:...] 标记在文本中
     """
     try:
-        response = requests.get(url, timeout=timeout)
-        if response.status_code != 200:
-            if logger:
-                logger.error(f"下载文件失败: {url}, status={response.status_code}")
-            return None
-        file_data = response.content
+        local_file = _read_local_upload(url)
+        if local_file is not None:
+            file_data, content_type = local_file
+        else:
+            response = requests.get(url, timeout=timeout)
+            if response.status_code != 200:
+                if logger:
+                    logger.error(f"下载文件失败: {url}, status={response.status_code}")
+                return None
+            file_data = response.content
+            content_type = response.headers.get("Content-Type", "").split(";")[0].strip()
         if len(file_data) == 0:
             return None
 
-        content_type = response.headers.get("Content-Type", "").split(";")[0].strip()
         file_kind = _classify_file(url, content_type)
 
         if file_kind == "image":
