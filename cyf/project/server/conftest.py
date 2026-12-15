@@ -58,6 +58,8 @@ def test_settings(tmp_db_dir):
         meta_refresh_hour=2,
         meta_refresh_minute=0,
         meta_refresh_on_startup=False,
+        model_meta_data_url="",
+        model_include_prefixes=["gpt", "gemini", "qwen", "deepseek"],
         usd_to_cny_rate=7.0,
         api_param_mode="default",
         enable_sql_execute=False,

@@ -65,10 +65,19 @@ usd_to_cny_rate=5
 # API parameter mode: 'default' for date strings, 'timestamp' for millisecond timestamps
 api_param_mode=default
 [model_filter]
-# 包含前缀（硬编码默认值：gpt,gemini）
-include_prefixes=gpt,gemini,qwen,nano-banana,deepseek
-# 排除关键词
+# 允许自动登记到 ModelMeta 的模型名前缀（决定哪些模型会出现在模型下拉框里，
+# 同时作为分组推断的兜底值）。不在列表里的模型不会被自动登记。
+include_prefixes=gpt,gemini,qwen,nano-banana,deepseek,glm,doubao,kimi,grok
+# 排除关键词（子串匹配，大小写不敏感）
 exclude_keywords=instruct,realtime,audio
+# 模型元数据接口（可选）。留空表示只用网关 /v1/models 推导模型清单；
+# 上游接口恢复后填上完整地址，元数据接口会优先使用。
+models_data_url=
+# 模型元数据定时刷新时间（服务器本地时间）
+meta_refresh_hour=2
+meta_refresh_minute=0
+# 启动时立即刷新一次
+meta_refresh_on_startup=true
 # 缓存时间（秒）
 cache_ttl=3600
 

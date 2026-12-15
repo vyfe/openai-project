@@ -28,6 +28,10 @@ class Settings:
     meta_refresh_hour: int
     meta_refresh_minute: int
     meta_refresh_on_startup: bool
+    # 模型元数据接口（可选）。留空表示只用网关 /v1/models 推导模型清单。
+    model_meta_data_url: str
+    # 允许自动登记到 ModelMeta 的模型名前缀（同时决定分组推断的兜底值）。
+    model_include_prefixes: list[str]
     usd_to_cny_rate: float
     api_param_mode: str
     enable_sql_execute: bool
@@ -133,6 +137,16 @@ def load_settings(conf_path: Optional[str] = None) -> Settings:
         meta_refresh_hour=int(conf.get("model_filter", "meta_refresh_hour", fallback="2")),
         meta_refresh_minute=int(conf.get("model_filter", "meta_refresh_minute", fallback="0")),
         meta_refresh_on_startup=_get_bool(conf, "model_filter", "meta_refresh_on_startup", fallback="true"),
+        model_meta_data_url=_get_str(conf, "model_filter", "models_data_url", fallback="").strip(),
+        model_include_prefixes=[
+            prefix.strip().lower()
+            for prefix in conf.get(
+                "model_filter",
+                "include_prefixes",
+                fallback="gpt,gemini,qwen,nano-banana,deepseek,glm,doubao,kimi,grok",
+            ).split(",")
+            if prefix.strip()
+        ],
         usd_to_cny_rate=float(conf.get("api", "usd_to_cny_rate", fallback="2.5")),
         api_param_mode=conf.get("api", "api_param_mode", fallback="default"),
         enable_sql_execute=_get_bool(conf, "admin", "enable_sql_execute", fallback="false"),

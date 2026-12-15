@@ -190,7 +190,7 @@ server {
 | `admin` | `enable_sql_execute` | SQL 后门开关（**生产务必 `false`**） |
 | `api` | `api_key` / `api_host` / `usd_to_cny_rate` / `api_param_mode` | OpenAI Key / Host（多值逗号分隔）/ 汇率 / 时间格式 |
 | `auth` | `access_token_ttl_seconds` / `refresh_token_ttl_seconds` | Token TTL（秒） |
-| `model_filter` | `cache_ttl` / `exclude_keywords` / `meta_refresh_*` | 实际生效的过滤仅 `exclude_keywords`（`include_prefixes` 已废弃，未被代码读取） |
+| `model_filter` | `cache_ttl` / `exclude_keywords` / `include_prefixes` / `models_data_url` / `meta_refresh_*` | 模型列表过滤用 `exclude_keywords`；`include_prefixes` 是元数据同步的登记白名单；`models_data_url` 留空则只用网关 `/v1/models` 推导 |
 | `claude` | `api_key` / `api_host` / `api_version` | Claude 独立配置；留空回退 `[api]` |
 
 完整 Key 清单与默认值见 [`AGENTS.md` 第 6 节](./AGENTS.md#6-配置说明cyfprojectserverconfconfini)。

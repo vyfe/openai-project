@@ -132,6 +132,7 @@ openai-project/
 │   │   │   ├── claude_service.py        # Claude Messages API 封装
 │   │   │   ├── message_normalizer.py    # 多 provider ↔ 项目 MessagePart 协议
 │   │   │   ├── model_service.py         # 模型缓存 + 过滤
+│   │   │   ├── model_meta_sync.py      # 模型元数据同步（增量 upsert + 分组推断）
 │   │   │   ├── host_service.py          # API Host 轮询 + 5 分钟黑名单
 │   │   │   ├── image_service.py         # 图片生成
 │   │   │   ├── dialog_service.py / dialog_context_service.py
@@ -186,7 +187,7 @@ openai-project/
 │   │   │   ├── auth_dto.py / chat_dto.py / dialog_dto.py / model_dto.py / common.py
 │   │   │
 │   │   ├── init/                # 一次性初始化脚本
-│   │   │   ├── init_model_meta.py        # 从 vveai.com 拉取模型元数据
+│   │   │   ├── init_model_meta.py        # 模型元数据同步脚本入口（逻辑在 service/model_meta_sync.py）
 │   │   │   └── init_user_data.py         # 配置文件用户 → 数据库迁移
 │   │   │
 │   │   ├── tools/               # check_quant_sources / gen_permission_matrix / quant_db_migrate
@@ -337,6 +338,13 @@ HTTP ──► routes/  (Flask Blueprint)
 
 - **Host 轮询 + 黑名单**：`host_service.random_client()` 在 `api_host_blacklist` 中选可用 host；失败后通过 `blacklist_lock` 加锁写入黑名单，`blacklist_duration = 5 * 60` 秒，后台线程到期清理。
 - **模型缓存与过滤**：`model_service.get_cached_models()` 用 `runtime_state.cache_expiry_time["models"]`（默认 3600s）；`filter_models()` 只使用 `model_filter.exclude_keywords`（大小写不敏感子串匹配），按模型元数据补充 `recommend/allow_net/model_desc/model_type/model_grp` 并按 `recommend desc, meta.id desc` 排序。
+- **模型元数据同步**（`service/model_meta_sync.py`，定时任务 `bootstrap_service.run_model_meta_refresh` 调用，每天 `meta_refresh_hour:meta_refresh_minute` + 启动时各一次）：
+  - 数据源优先级：① `[model_filter] models_data_url` 指定的元数据接口（留空则不用）；② 网关 OpenAI 兼容的 `/v1/models`。
+  - **两个源都拿不到时不写库**（不再用兜底常量污染 ModelMeta）。上游接口 2026-10-13 起 404，旧实现静默回退到 8 个写死默认模型，导致新模型两个月不入库、且 `model_grp` 为空被 `get_grouped_models()` 丢弃——表现为「线上不会自动获取最新模型」。
+  - 同步是**增量 upsert**：新模型按名称推断分组入库；已有模型补齐空分组、修正 `status_valid`（上游确实在提供），并同步元数据接口给出的描述/推荐位/联网标记。
+  - **人工配置的分组只补空、不覆盖**；`model_desc/recommend/allow_net/model_type` 在推导模式下不改动。
+  - 登记范围由 `[model_filter] include_prefixes` + `exclude_keywords` 决定，另有内置非对话模型过滤（向量/召回/语音/审核，见 `_NON_CHAT_KEYWORDS`）。
+  - 分组名与生产库现有人工分组一致（`gpt/claude/gemini/qwen/deepseek/glm/doubao/grok/kimi/nano-banana/生图`）；生图类模型新建时 `model_type=2`。
 - **流式 + 取消**：SSE 通过 `split_stream` 输出，`runtime_state.stream_cancel_registry` 记录可取消的会话，`split_stream_cancel` 通过 `stream_cancel_lock` 触发取消。
 - **认证与权限**：默认 `use_db_auth=True`，登录走 `users` 表；Token 为 **随机 opaque 串**（`secrets.token_urlsafe`，存 `users.token` JSON，不是 JWT）：`access_token_ttl_seconds=1800`、`refresh_token_ttl_seconds=604800`。模块权限由 `require_module_auth(role)` 按 `user_role` 表裁决：`/admin` 需 `admin`，`/quant` 需 `quant`，`/studio` 需 `sound`；前端路由守卫与后端装饰器双重校验。
 - **SQL 后门**：`admin.enable_sql_execute=true` 时开启 `/sql_execute`，**生产务必保持 false**。
@@ -710,8 +718,9 @@ HTTP ──► routes/  (Flask Blueprint)
 | `api` | `api_param_mode` | `default`（日期字符串）或 `timestamp`（毫秒） |
 | `auth` | `access_token_ttl_seconds` / `refresh_token_ttl_seconds` | 访问 / 刷新 Token TTL（opaque token，非 JWT；`conf.ini.tpl` 未提供该段，默认 1800 / 604800） |
 | `model_filter` | `cache_ttl` | 模型列表缓存秒数 |
-| `model_filter` | `exclude_keywords` | **唯一生效**的过滤：子串匹配排除（大小写不敏感） |
-| `model_filter` | `include_prefixes` | ⚠️ **配置项保留但代码未读取**（`settings.py` 不解析，`model_service.filter_models` 不使用）。改动它不会影响过滤行为——要改模型筛选请编辑 `exclude_keywords` 或在元数据表里维护 |
+| `model_filter` | `exclude_keywords` | 模型列表过滤：子串匹配排除（大小写不敏感）；同时用于元数据同步时跳过模型 |
+| `model_filter` | `include_prefixes` | **元数据同步的登记白名单**：只有命中这些前缀的模型才会被自动写入 ModelMeta（前缀同时作为分组推断的兜底值）。不影响 `filter_models()` 的过滤行为 |
+| `model_filter` | `models_data_url` | 模型元数据接口地址（可选）。留空 = 只用网关 `/v1/models` 推导；上游接口恢复后填完整地址即可优先使用 |
 | `model_filter` | `meta_refresh_hour` / `meta_refresh_minute` / `meta_refresh_on_startup` | 模型元数据定时刷新 |
 | `claude` | `api_key` / `api_host` / `api_version` | Claude SDK 独立配置，留空回退 `[api]`；`conf.ini.tpl` 未提供该段，需自加 |
 | `tools` | `web_search_*`（8 键） | 服务端本地网络搜索 |

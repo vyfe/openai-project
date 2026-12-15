@@ -26,11 +26,19 @@ def ensure_quant_runtime_dirs():
 
 def run_model_meta_refresh(logger, reason: str):
     try:
-        from init.init_model_meta import init_model_meta_data
+        from service.model_meta_sync import sync_model_meta
 
-        init_model_meta_data()
+        stats = sync_model_meta(logger=logger, reason=reason)
         invalidate_model_cache(reason=reason, logger=logger)
-        logger.info(f"模型元数据定时刷新成功，reason={reason}")
+        logger.info(
+            "模型元数据刷新完成，reason=%s, source=%s, 新增 %s, 更新 %s, 跳过 %s, 失败 %s",
+            reason,
+            stats.get("source"),
+            stats.get("created"),
+            stats.get("updated"),
+            stats.get("skipped"),
+            stats.get("errors"),
+        )
     except Exception as exc:
         logger.error(f"模型元数据定时刷新失败，reason={reason}, err={exc}")
 
