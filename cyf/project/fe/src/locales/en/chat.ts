@@ -125,7 +125,7 @@ export const enChat = {
   enterToSendHint: 'Enter to send, Shift+Enter for new line',
   enterToNewlineHint: 'Enter for new line, Ctrl+Enter to send',
   dragDropOrClickUpload: 'Drag & drop or click to upload',
-  uploadMultipleHint: 'Select or drop multiple files, up to {max} at a time',
+  uploadMultipleHint: 'Images, PDF, Word/Excel/PPT and text/code files; select or drop multiple, up to {max} at a time',
   tooManyFiles: 'You can upload up to {max} files',
   fileDuplicate: '"{name}" is already attached',
   uploadInProgress: 'Files are still uploading, please wait',
