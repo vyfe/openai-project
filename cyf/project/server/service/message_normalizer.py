@@ -125,24 +125,26 @@ IMAGE_CONTENT_TYPES = {
     "image/webp", "image/bmp", "image/tiff",
 }
 
-# 已知的图片文件扩展名
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".svg"}
+# 已知的图片文件扩展名（只放多模态模型普遍支持的格式；svg 模型不认，走不支持兜底）
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
 # 文本类文件扩展名 → 读取内容作为 text 块
 TEXT_FILE_EXTENSIONS = {
-    ".txt", ".md", ".markdown", ".json", ".csv", ".xml", ".yaml", ".yml",
+    ".txt", ".md", ".markdown", ".json", ".csv", ".tsv", ".xml", ".yaml", ".yml", ".ipynb",
     ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css", ".scss", ".less",
-    ".log", ".sh", ".bash", ".zsh", ".cfg", ".ini", ".toml", ".conf",
+    ".log", ".sh", ".bash", ".zsh", ".cfg", ".ini", ".toml", ".conf", ".properties",
     ".java", ".c", ".cpp", ".h", ".hpp", ".go", ".rs", ".rb", ".php",
     ".sql", ".r", ".m", ".swift", ".kt", ".scala", ".vue", ".svelte",
 }
 
 # 文档类扩展名 → 提取文本（PDF 无文本层时把扫描页转成图片内联）
-DOCUMENT_EXTENSIONS = {".pdf", ".pptx", ".ppt"}
+DOCUMENT_EXTENSIONS = {".pdf", ".pptx", ".ppt", ".docx", ".xlsx"}
 DOCUMENT_CONTENT_TYPES = {
     "application/pdf",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
 
 # 单个附件内联到模型输入的最大文本字符数（防止长文档撑爆上下文）
@@ -150,6 +152,9 @@ MAX_ATTACHMENT_TEXT_CHARS = 30000
 # 单份 PDF 最多处理的文本页数 / 扫描页转图片数
 MAX_PDF_TEXT_PAGES = 40
 MAX_PDF_IMAGE_PAGES = 10
+# xlsx 最多读取的工作表数 / 单表行数
+MAX_XLSX_SHEETS = 10
+MAX_XLSX_ROWS = 500
 # 单张内联图片最大字节数（原始字节）
 MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
 
@@ -378,10 +383,69 @@ def _extract_pptx_text(
         return ""
 
 
+def _extract_docx_text(
+    file_data: bytes, filename: str = "", logger: Optional[logging.Logger] = None
+) -> str:
+    """用标准库从 docx 的 word/document.xml 提取段落文本。"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_data)) as archive:
+            xml = archive.read("word/document.xml").decode("utf-8", "ignore")
+    except Exception as exc:
+        if logger:
+            logger.warning(f"解析 docx 失败: {exc}")
+        return ""
+    paragraphs: List[str] = []
+    for paragraph in re.split(r"</w:p>", xml):
+        texts = re.findall(r"<w:t[^>]*>(.*?)</w:t>", paragraph, flags=re.S)
+        if not texts:
+            continue
+        joined = unescape("".join(texts)).strip()
+        if joined:
+            paragraphs.append(joined)
+    return "\n".join(paragraphs).strip()
+
+
+def _extract_xlsx_text(
+    file_data: bytes, filename: str = "", logger: Optional[logging.Logger] = None
+) -> str:
+    """用 openpyxl 读取 xlsx 工作表文本（每行用制表符拼接）。"""
+    try:
+        from openpyxl import load_workbook
+    except ImportError:
+        if logger:
+            logger.warning("未安装 openpyxl，xlsx 无法提取文本，将回退为链接")
+        return ""
+    try:
+        workbook = load_workbook(io.BytesIO(file_data), read_only=True, data_only=True)
+    except Exception as exc:
+        if logger:
+            logger.warning(f"解析 xlsx 失败: {exc}")
+        return ""
+    chunks: List[str] = []
+    try:
+        for sheet in workbook.worksheets[:MAX_XLSX_SHEETS]:
+            rows: List[str] = []
+            for row in sheet.iter_rows(values_only=True):
+                if len(rows) >= MAX_XLSX_ROWS:
+                    rows.append("...(行数过多已截断)")
+                    break
+                cells = [str(cell).strip() for cell in row if cell is not None and str(cell).strip()]
+                if cells:
+                    rows.append("\t".join(cells))
+            if rows:
+                chunks.append(f"[工作表: {sheet.title}]\n" + "\n".join(rows))
+    except Exception as exc:
+        if logger:
+            logger.warning(f"读取 xlsx 内容失败: {exc}")
+    finally:
+        workbook.close()
+    return "\n\n".join(chunks).strip()
+
+
 def _process_document(
     url: str, file_data: bytes, logger: Optional[logging.Logger] = None
 ) -> Optional[_FileResult]:
-    """处理 PDF / PPTX / PPT 文档：优先提取文本，扫描版 PDF 回退为页面图片。"""
+    """处理 PDF / PPTX / PPT / DOCX / XLSX 文档：优先提取文本，扫描版 PDF 回退为页面图片。"""
     path = unquote(urlparse(url).path).lower()
     filename = os.path.basename(path) or "file"
     if path.endswith(".pdf"):
@@ -405,6 +469,24 @@ def _process_document(
         if logger:
             logger.warning(f"PPTX 未提取到文本，保留链接: {filename}")
         return None
+    if path.endswith(".docx"):
+        text = _extract_docx_text(file_data, filename=filename, logger=logger)
+        if text:
+            if logger:
+                logger.info(f"DOCX 文本已提取: {filename}, {len(text)} 字符")
+            return _FileResult("text", _truncate_inline_text(text, filename=filename, logger=logger))
+        if logger:
+            logger.warning(f"DOCX 未提取到文本，保留链接: {filename}")
+        return None
+    if path.endswith(".xlsx"):
+        text = _extract_xlsx_text(file_data, filename=filename, logger=logger)
+        if text:
+            if logger:
+                logger.info(f"XLSX 文本已提取: {filename}, {len(text)} 字符")
+            return _FileResult("text", _truncate_inline_text(text, filename=filename, logger=logger))
+        if logger:
+            logger.warning(f"XLSX 未提取到文本，保留链接: {filename}")
+        return None
     if logger:
         logger.warning(f"旧版 PPT 暂不支持内容提取，保留链接: {filename}")
     return None
@@ -418,7 +500,7 @@ def process_file_for_multimodal(
     - 图片：返回 data URL（base64 编码），用于 image_url 块
     - 文本文件：读取并返回文本内容，用于 text 块
     - PDF：提取文本层内联；扫描版（无文本层）把页面图片转成 data URL 列表
-    - PPTX：提取幻灯片文本内联；旧版 PPT 暂不支持
+    - PPTX / DOCX / XLSX：提取文本内联；旧版 PPT 暂不支持
     - 不支持的格式：返回 None，保留原始 [FILE_URL:...] 标记在文本中
     """
     try:

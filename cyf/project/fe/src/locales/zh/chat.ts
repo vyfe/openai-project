@@ -125,7 +125,7 @@ export const zhChat = {
   enterToSendHint: '回车发送，Shift+回车换行',
   enterToNewlineHint: '回车换行，Ctrl+回车发送',
   dragDropOrClickUpload: '拖拽或点击上传',
-  uploadMultipleHint: '支持多选或拖拽多个文件，单次最多 {max} 个',
+  uploadMultipleHint: '支持图片、PDF、Word/Excel/PPT 与文本/代码文件，可多选或拖拽，单次最多 {max} 个',
   tooManyFiles: '最多只能上传 {max} 个文件',
   fileDuplicate: '文件“{name}”已在列表中',
   uploadInProgress: '文件正在上传，请稍候',

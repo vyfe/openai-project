@@ -85,6 +85,13 @@ describe('InputArea 多文件上传', () => {
     expect(upload.props('showFileList')).toBe(false)
   })
 
+  it('上传控件接受图片、PDF、Word/Excel/PPT 与文本/代码文件', () => {
+    const accept = mountInputArea().findComponent({ name: 'ElUpload' }).props('accept') as string
+    for (const ext of ['.png', '.webp', '.pdf', '.docx', '.xlsx', '.pptx', '.ppt', '.csv', '.json', '.py', '.md']) {
+      expect(accept).toContain(ext)
+    }
+  })
+
   it('一次选择多个文件时逐个上传，并把全部标记写入消息', async () => {
     mockUploadByName()
     const wrapper = mountInputArea('总结这些文件')

@@ -286,6 +286,19 @@ class TestClassifyFile:
         assert _classify_file("http://x.com/slides.pptx", "") == "document"
         assert _classify_file("http://x.com/old.ppt", "") == "document"
 
+    def test_docx_and_xlsx_are_document(self):
+        assert _classify_file("http://x.com/a.docx", "") == "document"
+        assert _classify_file("http://x.com/a.xlsx", "") == "document"
+        assert _classify_file("http://x.com/file.bin", "application/vnd.openxmlformats-officedocument.wordprocessingml.document") == "document"
+        assert _classify_file("http://x.com/file.bin", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") == "document"
+
+    def test_webp_is_image(self):
+        assert _classify_file("http://x.com/a.webp", "") == "image"
+
+    def test_svg_is_not_supported(self):
+        # 多模态模型不认 svg，落到不支持兜底
+        assert _classify_file("http://x.com/a.svg", "") == "unsupported"
+
     def test_default_to_content_type_pdf(self):
         assert _classify_file("http://x.com/file.bin", "application/pdf") == "document"
 
@@ -1030,3 +1043,68 @@ class TestDocumentAttachmentConverters:
         ]
         result = convert_dialog_for_text_models(dialog)
         assert result == dialog
+
+
+
+def _docx_bytes(paragraphs):
+    body = "".join(f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in paragraphs)
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body>{body}</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("word/document.xml", xml)
+    return buf.getvalue()
+
+
+def _xlsx_bytes(rows, sheet_title="Sheet1"):
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = sheet_title
+    for row in rows:
+        sheet.append(row)
+    buf = io.BytesIO()
+    workbook.save(buf)
+    workbook.close()
+    return buf.getvalue()
+
+
+class TestOfficeDocumentAttachments:
+    def _process(self, url, data, content_type="application/octet-stream"):
+        with patch("service.message_normalizer._read_local_upload", return_value=(data, content_type)):
+            return process_file_for_multimodal(url)
+
+    def test_docx_text_is_extracted(self):
+        data = _docx_bytes(["会议纪要标题", "第一项议题内容"])
+        result = self._process("https://api.chat-h.cc/download/meeting.docx", data)
+
+        assert result.kind == "text"
+        assert "会议纪要标题" in result.data
+        assert "第一项议题内容" in result.data
+
+    def test_empty_docx_returns_none(self):
+        result = self._process("https://api.chat-h.cc/download/empty.docx", _docx_bytes([]))
+        assert result is None
+
+    def test_xlsx_cells_are_extracted(self):
+        data = _xlsx_bytes([["姓名", "金额"], ["张三", 1200], ["李四", 3400]], sheet_title="预算")
+        result = self._process("https://api.chat-h.cc/download/budget.xlsx", data)
+
+        assert result.kind == "text"
+        assert "预算" in result.data
+        assert "张三" in result.data
+        assert "3400" in result.data
+
+    def test_xlsx_in_text_model_turn(self):
+        from service.message_normalizer import convert_user_message_for_text_model
+
+        data = _xlsx_bytes([["项目", "数量"], ["A", 3]])
+        with patch("service.message_normalizer.process_file_for_multimodal", return_value=_FileResult("text", "项目\t数量\nA\t3")):
+            result = convert_user_message_for_text_model(
+                {"role": "user", "content": "汇总\n[FILE_URL:https://api.chat-h.cc/download/a.xlsx]"}
+            )
+        assert "项目\t数量" in result["content"]

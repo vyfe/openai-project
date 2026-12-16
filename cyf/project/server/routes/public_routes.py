@@ -160,7 +160,7 @@ def upload():
         file.save(file_fullname)
         os.chmod(file_fullname, 0o755)
         return {"content": f":4567/download/{filename}"}, 200
-    return {"msg": "文件格式不支持，只支持pdf、通用图片等"}, 200
+    return {"msg": "文件格式不支持，请上传图片、PDF、Word/Excel/PPT 或文本文件"}, 200
 
 
 @public_bp.route("/split", methods=["POST", "GET"])

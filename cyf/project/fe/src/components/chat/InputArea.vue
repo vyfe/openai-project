@@ -63,7 +63,7 @@
                   <el-button v-if="attachments.length > 0" type="danger" size="small" text @click="clearFiles">{{ t('chat.clear') }}</el-button>
                 </div>
                 <el-upload ref="uploadRef" drag multiple :auto-upload="false" :show-file-list="false" :on-change="handleFileChange"
-                  accept=".txt,.pdf,.png,.jpg,.jpeg,.gif,.ppt,.pptx,.md,.markdown">
+                  :accept="UPLOAD_ACCEPT">
                   <el-icon><upload-filled /></el-icon>
                   <div class="el-upload__text">{{ t('chat.dragDropOrClickUpload') }}</div>
                 </el-upload>
@@ -167,6 +167,23 @@ const MAX_ATTACHMENTS = 20
 const MAX_CONCURRENT_UPLOADS = 3
 /** 与后端 /download 的单文件上限保持一致（20MB） */
 const MAX_FILE_SIZE = 20 * 1024 * 1024
+
+/**
+ * 允许上传的附件类型，与后端 runtime.ALLOWED_UPLOAD_EXTENSIONS 保持一致：
+ * 图片（模型直接看图）、文档（后端提取文本/扫描页转图片）、文本与代码（内联文本）。
+ */
+const UPLOAD_ACCEPT = [
+  // 图片
+  '.png', '.jpg', '.jpeg', '.gif', '.webp',
+  // 文档
+  '.pdf', '.pptx', '.ppt', '.docx', '.xlsx',
+  // 文本 / 代码 / 数据
+  '.txt', '.md', '.markdown', '.json', '.csv', '.tsv', '.xml', '.yaml', '.yml', '.ipynb',
+  '.log', '.ini', '.cfg', '.conf', '.toml', '.properties',
+  '.py', '.js', '.ts', '.jsx', '.tsx', '.html', '.htm', '.css', '.scss', '.less',
+  '.sh', '.bash', '.zsh', '.sql', '.java', '.c', '.cpp', '.h', '.hpp', '.go', '.rs',
+  '.rb', '.php', '.r', '.m', '.swift', '.kt', '.scala', '.vue', '.svelte',
+].join(',')
 
 const props = withDefaults(defineProps<Props>(), {
   sendPreference: 'enter',

@@ -330,7 +330,7 @@ HTTP ──► routes/  (Flask Blueprint)
 | 默认 / `openai` 等 | `service/chat_service.py` + `openai` SDK | 多 Host 轮询，5 分钟黑名单（`host_service.random_client`） |
 | `claude` | `service/claude_service.py` | Anthropic Messages API；走 `[claude]` 段独立配置（缺省回退到 `[api]`） |
 | Gemini 模型 | `message_normalizer` 把 `[FILE_URL:...]` 文本标记转 `{type: "file_url"}` | 兼容 Gemini 多模态入参；Gemini 可直接访问附件 URL，其余模型不行 |
-| 多模态入参 | `message_normalizer` 附件转换：图片 → base64 `image_url`；文本/PDF/PPTX → 提取文本内联；扫描版 PDF → 页面图片转 `image_url` | `model_type=3` 触发；附件 URL 指向本服务 `/download/<文件名>` 时直接读 `upload_dir`，不回源下载 |
+| 多模态入参 | `message_normalizer` 附件转换：图片 → base64 `image_url`；文本/PDF/PPTX/DOCX/XLSX → 提取文本内联；扫描版 PDF → 页面图片转 `image_url` | `model_type=3` 触发；附件 URL 指向本服务 `/download/<文件名>` 时直接读 `upload_dir`，不回源下载 |
 | 文本模型附件 | `convert_dialog_for_text_models`：文本/PDF/PPTX 提取内容内联；图片保留链接并提示 | `model_type=1` 兜底分支；避免只给模型一个它访问不了的公网链接 |
 
 `service/handoff_service.py` + `/handoff` 端点把长会话压缩成可粘贴的交接摘要；模型取 `model_override` 或源对话 `modelname`（无固定默认），Claude 模型走 Claude 客户端，其余走 OpenAI 客户端。
@@ -544,10 +544,11 @@ HTTP ──► routes/  (Flask Blueprint)
 - **聊天**：`components/chat/` 下 5 个组件（`ChatContent`、`ChatSidebar`、`ChatToolbar`、`InputArea`、`UserSettings`）+ `types.ts`。`ChatContent.vue` 已从 2758 行拆到 938 行：Markdown 渲染、消息纯函数、截图导出、mermaid、勾选/复制/删除、滚动、流式请求分别落在 `composables/chat/` 下 7 个模块，发送/流式/重试/续写由 `useChatStream` 统一承载。
 - **聊天附件（多文件 + 后续对话）**：`InputArea.vue` 的 `el-upload` 开启 `multiple` 且关闭组件自带列表，文件逐个走 `/download` 上传（并发上限 3、单次最多 20 个、按 `名称|大小|修改时间` 去重），上传中禁止发送，失败文件不随消息发送；`send-message` 只带消息文本，附件以 `[FILE_URL:...]` 追加。`useChatStream.buildDialogArrayFromSnapshot` 会把**最近一次带附件的用户消息**里、已滑出上下文窗口的附件标记补到当前消息上（`contextCount=0` 也一样），窗口内或当前消息已有的不重复补，保证后续对话仍能读到文件。
 - **附件内容编码（模型输入，`message_normalizer.process_file_for_multimodal`）**：除 Gemini 外多数模型不能访问公网 URL，因此附件在发给模型前会被转成模型可直接消费的内容，而不是只留 `[FILE_URL:...]` 链接：
-  - 图片 → base64 `data:` URL（Claude 用 `image` source 块）
+  - 图片 → base64 `data:` URL（Claude 用 `image` source 块；支持 `png/jpg/jpeg/gif/webp`，`svg` 不在白名单）
   - 文本类文件 → 内联文本内容
   - PDF → `pypdf` 提取文本层内联；扫描件（无文本层）提取页面 JPEG/PNG 嵌入图转 `image_url` 块（最多 `MAX_PDF_IMAGE_PAGES=10` 页）
   - PPTX → 标准库读 `ppt/slides/slideN.xml` 提取文本；旧版 `.ppt` 暂不支持，回退链接
+  - DOCX → 标准库读 `word/document.xml` 提取段落文本；XLSX → `openpyxl` 读各工作表（最多 10 表 × 500 行），按行拼接
   - 内联文本统一按 `MAX_ATTACHMENT_TEXT_CHARS=30000` 截断并标注原文长度
   - 多模态模型（`model_type=3`）与 Claude 走上述编码；纯文本模型走 `convert_dialog_for_text_models`（文档/文本内联，图片保留链接并提示）；Gemini 仍用 `file_url`
 - **Admin**：`components/admin/` 下 7 个表格组件 + `views/Admin.vue` 用 Tab 切换。
@@ -735,7 +736,7 @@ HTTP ──► routes/  (Flask Blueprint)
 | `minimax` | `api_key` / `region` / `key_kind` / `model` / `timeout_seconds` / `storage_dir` | 语音凭据（`MINIMAX_API_KEY` 优先，不回退聊天凭据） |
 | `minimax_music` | `api_key` / `region` / `key_kind` / `model` / `timeout_seconds` | 音乐/复刻凭据（留空回退 `[minimax]`） |
 
-> `runtime_state.allowed_extensions = {txt,pdf,png,jpg,jpeg,gif,ppt,pptx,md}`（在 `conf/runtime.py` 硬编码，与 `[common]` 段无关）。
+> `runtime_state.allowed_extensions` 来自 `conf/runtime.py` 的 `ALLOWED_UPLOAD_EXTENSIONS`（图片 `png/jpg/jpeg/gif/webp`、文档 `pdf/pptx/ppt/docx/xlsx`、常见文本与代码文件，与 `[common]` 段无关）。**前端 `InputArea.vue` 的 `UPLOAD_ACCEPT` 必须与它保持一致**，由 `tests/unit/test_upload_extensions.py` 强制校验。
 > `runtime_state.use_db_auth = True`（同上，硬编码）。
 
 ---

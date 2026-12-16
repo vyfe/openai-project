@@ -16,7 +16,7 @@
 - 多 API Host 轮询 + 失败自动拉黑 5 分钟
 - 多用户、多 Key、模型过滤与缓存
 - SSE 流式输出 + 浏览器 AbortController 取消
-- 多文件上传（`txt/pdf/png/jpg/jpeg/gif/ppt/pptx/md`，单次最多 20 个、单文件最大 50MB），附件在后续对话中继续可用
+- 多文件上传（图片 `png/jpg/jpeg/gif/webp`、文档 `pdf/pptx/ppt/docx/xlsx`、文本与代码文件，单次最多 20 个、单文件最大 50MB），附件在后续对话中继续可用
 - 附件自动转成模型可直接读取的内容：图片/扫描版 PDF 转 base64 图片，文本/PDF/PPTX 提取文本内联（不依赖模型访问公网链接）
 - 双 Token（opaque access/refresh）鉴权 + 401 自动刷新
 - Gemini `[FILE_URL:...]` 文本标记自动转多模态入参
@@ -235,7 +235,7 @@ QUANT_LOGIN_PASSWORD=<平台登录密码>
 
 - 用户认证默认走数据库（`use_db_auth=True`），`users` 段是单一来源。
 - 双 Token（access/refresh 均为随机不透明串，存库）：`Authorization: Bearer <access_token>`，刷新走 `POST /never_guess_my_usage/token/refresh`。
-- 文件上传白名单硬编码在 `conf/runtime.py::RuntimeState.allowed_extensions`。
+- 文件上传白名单来自 `conf/runtime.py::ALLOWED_UPLOAD_EXTENSIONS`，前端 `InputArea.vue` 的 `UPLOAD_ACCEPT` 与之一致（由后端单测校验）。
 - SQL 后门必须保持关闭（生产由运维侧审计 `enable_sql_execute` 配置）。
 - `cyf/project/*/conf/conf.ini` 与 `cyf/project/*/conf/key.*` 已在 `.gitignore` 内，禁止提交。
 - `cyf/project/*/conf/conf.ini.tpl` 只放占位符；生产密钥一律留在服务器配置或环境变量。量化数据库备份（`*.db.bak*`）、`.priv` 私钥文件同样禁止提交。
