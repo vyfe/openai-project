@@ -5,13 +5,16 @@
 """
 
 import base64
+import io
 import logging
 import mimetypes
 import os
 import re
 import time
+import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
+from xml.sax.saxutils import unescape
 
 import requests
 
@@ -134,28 +137,55 @@ TEXT_FILE_EXTENSIONS = {
     ".sql", ".r", ".m", ".swift", ".kt", ".scala", ".vue", ".svelte",
 }
 
+# 文档类扩展名 → 提取文本（PDF 无文本层时把扫描页转成图片内联）
+DOCUMENT_EXTENSIONS = {".pdf", ".pptx", ".ppt"}
+DOCUMENT_CONTENT_TYPES = {
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.ms-powerpoint",
+}
+
+# 单个附件内联到模型输入的最大文本字符数（防止长文档撑爆上下文）
+MAX_ATTACHMENT_TEXT_CHARS = 30000
+# 单份 PDF 最多处理的文本页数 / 扫描页转图片数
+MAX_PDF_TEXT_PAGES = 40
+MAX_PDF_IMAGE_PAGES = 10
+# 单张内联图片最大字节数（原始字节）
+MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
+
 # 文件处理结果类型
 class _FileResult:
-    """多模态文件处理结果。"""
+    """文件处理结果。
+
+    kind:
+    - "image": data 为 data URL 字符串
+    - "text": data 为提取出的文本内容
+    - "images": data 为 data URL 列表（扫描版 PDF 的页面图片）
+    """
     __slots__ = ("kind", "data")
-    def __init__(self, kind: str, data: str):
-        self.kind = kind  # "image" | "text" | "unsupported"
-        self.data = data  # data URL or text content
+    def __init__(self, kind: str, data: Any):
+        self.kind = kind
+        self.data = data
 
 
 def _classify_file(url: str, content_type: str) -> str:
-    """根据 URL 扩展名和 Content-Type 判断文件类别：image / text / unsupported。"""
+    """根据 URL 扩展名和 Content-Type 判断文件类别：image / document / text / unsupported。"""
     path = urlparse(url).path.lower()
     # 先看扩展名
     for ext in IMAGE_EXTENSIONS:
         if path.endswith(ext):
             return "image"
+    for ext in DOCUMENT_EXTENSIONS:
+        if path.endswith(ext):
+            return "document"
     for ext in TEXT_FILE_EXTENSIONS:
         if path.endswith(ext):
             return "text"
     # 扩展名未知时，看 Content-Type
     if content_type in IMAGE_CONTENT_TYPES:
         return "image"
+    if content_type in DOCUMENT_CONTENT_TYPES:
+        return "document"
     if content_type.startswith("text/") or content_type in {
         "application/json", "application/xml", "application/javascript",
         "application/x-yaml", "application/x-sh",
@@ -206,6 +236,180 @@ def _read_local_upload(url: str) -> Optional[Tuple[bytes, str]]:
         return None
 
 
+def _truncate_inline_text(text: str, filename: str = "", logger: Optional[logging.Logger] = None) -> str:
+    """截断过长的内联文本，并在末尾标注总长度，避免长文档撑爆上下文。"""
+    if len(text) <= MAX_ATTACHMENT_TEXT_CHARS:
+        return text
+    if logger:
+        logger.warning(f"附件文本过长已截断: {filename}, 原文 {len(text)} 字符")
+    return text[:MAX_ATTACHMENT_TEXT_CHARS] + (
+        f"\n\n...(内容过长已截断，原文共 {len(text)} 字符)\n"
+    )
+
+
+def _open_pdf_reader(file_data: bytes, logger: Optional[logging.Logger] = None):
+    """打开 PDF 读取器；未安装 pypdf 或解析失败时返回 None。"""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        try:
+            from PyPDF2 import PdfReader
+        except ImportError:
+            if logger:
+                logger.warning("未安装 pypdf，PDF 附件无法提取内容，将回退为链接")
+            return None
+    try:
+        reader = PdfReader(io.BytesIO(file_data))
+        if reader.is_encrypted:
+            try:
+                reader.decrypt("")
+            except Exception:
+                return None
+        return reader
+    except Exception as exc:
+        if logger:
+            logger.warning(f"解析 PDF 失败: {exc}")
+        return None
+
+
+def _extract_pdf_text(
+    file_data: bytes, filename: str = "", logger: Optional[logging.Logger] = None
+) -> str:
+    """提取 PDF 文本层内容；扫描件（没有文本层）返回空串。"""
+    reader = _open_pdf_reader(file_data, logger=logger)
+    if reader is None:
+        return ""
+    try:
+        pages = list(reader.pages)
+    except Exception as exc:
+        if logger:
+            logger.warning(f"读取 PDF 页失败: {exc}")
+        return ""
+    if len(pages) > MAX_PDF_TEXT_PAGES and logger:
+        logger.warning(f"PDF 页数超过 {MAX_PDF_TEXT_PAGES} 页，仅提取前 {MAX_PDF_TEXT_PAGES} 页: {filename}")
+    chunks: List[str] = []
+    for page in pages[:MAX_PDF_TEXT_PAGES]:
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            text = ""
+        if text.strip():
+            chunks.append(text.strip())
+    return "\n\n".join(chunks).strip()
+
+
+def _detect_image_mime(raw: bytes) -> Optional[str]:
+    """根据文件头识别内联图片格式；不支持的格式返回 None。"""
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _extract_pdf_page_images(
+    file_data: bytes, filename: str = "", logger: Optional[logging.Logger] = None
+) -> List[str]:
+    """扫描版 PDF 没有文本层时，把页面里的嵌入图片提取成 data URL，供多模态模型直接看图。"""
+    reader = _open_pdf_reader(file_data, logger=logger)
+    if reader is None:
+        return []
+    try:
+        pages = list(reader.pages)[:MAX_PDF_IMAGE_PAGES]
+    except Exception as exc:
+        if logger:
+            logger.warning(f"读取 PDF 页失败: {exc}")
+        return []
+    images: List[str] = []
+    for page in pages:
+        try:
+            resources = page.get("/Resources")
+            if resources is None:
+                continue
+            resources = resources.get_object() if hasattr(resources, "get_object") else resources
+            xobjects = resources.get("/XObject")
+            if xobjects is None:
+                continue
+            xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+            for key in xobjects:
+                obj = xobjects[key].get_object()
+                if str(obj.get("/Subtype")) != "/Image":
+                    continue
+                raw = obj.get_data()
+                mime = _detect_image_mime(raw) if raw else None
+                if mime is None or len(raw) > MAX_INLINE_IMAGE_BYTES:
+                    continue
+                images.append(f"data:{mime};base64,{base64.b64encode(raw).decode('utf-8')}")
+        except Exception as exc:
+            if logger:
+                logger.warning(f"提取 PDF 页面图片失败（已跳过该页）: {exc}")
+            continue
+    if images and logger:
+        logger.info(f"扫描件 PDF 已转为 {len(images)} 页图片: {filename}")
+    return images
+
+
+def _extract_pptx_text(
+    file_data: bytes, filename: str = "", logger: Optional[logging.Logger] = None
+) -> str:
+    """用标准库从 pptx 的 slide XML 中提取文本（不引入额外依赖）。"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_data)) as archive:
+            slide_names = [
+                name for name in archive.namelist()
+                if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)
+            ]
+            slide_names.sort(key=lambda name: int(re.search(r"(\d+)", name).group(1)))
+            chunks: List[str] = []
+            for name in slide_names:
+                xml = archive.read(name).decode("utf-8", "ignore")
+                texts = re.findall(r"<a:t[^>]*>(.*?)</a:t>", xml, flags=re.S)
+                joined = "".join(unescape(text) for text in texts).strip()
+                if joined:
+                    chunks.append(joined)
+            return "\n\n".join(chunks).strip()
+    except Exception as exc:
+        if logger:
+            logger.warning(f"解析 pptx 失败: {exc}")
+        return ""
+
+
+def _process_document(
+    url: str, file_data: bytes, logger: Optional[logging.Logger] = None
+) -> Optional[_FileResult]:
+    """处理 PDF / PPTX / PPT 文档：优先提取文本，扫描版 PDF 回退为页面图片。"""
+    path = unquote(urlparse(url).path).lower()
+    filename = os.path.basename(path) or "file"
+    if path.endswith(".pdf"):
+        text = _extract_pdf_text(file_data, filename=filename, logger=logger)
+        if text:
+            if logger:
+                logger.info(f"PDF 文本已提取: {filename}, {len(text)} 字符")
+            return _FileResult("text", _truncate_inline_text(text, filename=filename, logger=logger))
+        images = _extract_pdf_page_images(file_data, filename=filename, logger=logger)
+        if images:
+            return _FileResult("images", images)
+        if logger:
+            logger.warning(f"PDF 未提取到文本或图片，保留链接: {filename}")
+        return None
+    if path.endswith(".pptx"):
+        text = _extract_pptx_text(file_data, filename=filename, logger=logger)
+        if text:
+            if logger:
+                logger.info(f"PPTX 文本已提取: {filename}, {len(text)} 字符")
+            return _FileResult("text", _truncate_inline_text(text, filename=filename, logger=logger))
+        if logger:
+            logger.warning(f"PPTX 未提取到文本，保留链接: {filename}")
+        return None
+    if logger:
+        logger.warning(f"旧版 PPT 暂不支持内容提取，保留链接: {filename}")
+    return None
+
+
 def process_file_for_multimodal(
     url: str, logger: Optional[logging.Logger] = None, timeout: int = 30
 ) -> Optional[_FileResult]:
@@ -213,6 +417,8 @@ def process_file_for_multimodal(
 
     - 图片：返回 data URL（base64 编码），用于 image_url 块
     - 文本文件：读取并返回文本内容，用于 text 块
+    - PDF：提取文本层内联；扫描版（无文本层）把页面图片转成 data URL 列表
+    - PPTX：提取幻灯片文本内联；旧版 PPT 暂不支持
     - 不支持的格式：返回 None，保留原始 [FILE_URL:...] 标记在文本中
     """
     try:
@@ -249,6 +455,9 @@ def process_file_for_multimodal(
             b64_data = base64.b64encode(file_data).decode("utf-8")
             return _FileResult("image", f"data:{content_type};base64,{b64_data}")
 
+        elif file_kind == "document":
+            return _process_document(url, file_data, logger=logger)
+
         elif file_kind == "text":
             # 尝试 UTF-8 解码，失败则用 Latin-1 兜底
             try:
@@ -256,6 +465,7 @@ def process_file_for_multimodal(
             except UnicodeDecodeError:
                 text = file_data.decode("latin-1")
             filename = urlparse(url).path.rsplit("/", 1)[-1] or "file"
+            text = _truncate_inline_text(text, filename=filename, logger=logger)
             if logger:
                 logger.info(f"文本文件已读取: {filename}, {len(text)} 字符")
             return _FileResult("text", text)
@@ -295,6 +505,7 @@ def convert_user_message_for_multimodal(
     根据文件类型分别处理：
     - 图片（png/jpg/gif 等）→ image_url 块（base64 data URL）
     - 文本文件（txt/md/json/py 等）→ text 块（读取文件内容）
+    - PDF / PPTX → text 块（提取文档文本）；扫描版 PDF → 逐页 image_url 块
     - 不支持的格式 → 保留原始 [FILE_URL:...] 标记在文本中
 
     输入示例: {"role": "user", "content": "描述这张图\\n[FILE_URL:http://x/a.png]"}
@@ -320,13 +531,13 @@ def convert_user_message_for_multimodal(
         content_array.append({"type": "text", "text": clean_text})
 
     for url in file_urls:
+        filename = urlparse(url).path.rsplit("/", 1)[-1] or "file"
         result = process_file_for_multimodal(url, logger=logger, timeout=timeout)
         if result is None:
             # 下载失败或不支持的格式：保留原始标记在文本中
-            filename = urlparse(url).path.rsplit("/", 1)[-1] or "file"
             content_array.append({
                 "type": "text",
-                "text": f"\n[附件: {filename}]\n[链接: {url}]\n",
+                "text": f"\n[附件: {filename}]\n[链接: {url}]\n[说明: 未能自动解析该附件内容]\n",
             })
             continue
 
@@ -336,11 +547,21 @@ def convert_user_message_for_multimodal(
                 "image_url": {"url": result.data},
             })
         elif result.kind == "text":
-            filename = urlparse(url).path.rsplit("/", 1)[-1] or "file"
             content_array.append({
                 "type": "text",
                 "text": f"\n--- 文件: {filename} ---\n{result.data}\n--- 文件结束 ---\n",
             })
+        elif result.kind == "images":
+            images = result.data if isinstance(result.data, list) else []
+            content_array.append({
+                "type": "text",
+                "text": f"\n[扫描件: {filename}] 已转为 {len(images)} 页图片附后\n",
+            })
+            for data_url in images:
+                content_array.append({
+                    "type": "image_url",
+                    "image_url": {"url": data_url},
+                })
 
     # 如果 content_array 为空（极端情况），回退到原始文本
     if not content_array:
@@ -362,6 +583,57 @@ def convert_dialog_for_multimodal(
         role = msg.get("role", "")
         if role == "user":
             converted.append(convert_user_message_for_multimodal(msg, logger=logger))
+        else:
+            converted.append(msg)
+    return converted
+
+
+def convert_user_message_for_text_model(
+    message: Dict[str, Any],
+    logger: Optional[logging.Logger] = None,
+    timeout: int = 30,
+) -> Dict[str, Any]:
+    """纯文本模型（model_type=1）的用户消息转换。
+
+    文本类文件与可提取文本的文档（PDF/PPTX）直接内联内容；图片/扫描件保留链接并提示模型无法看图。
+    这类模型大多不能访问网络资源，所以不能只把 [FILE_URL:...] 链接留给它。
+    """
+    text_content = message.get("content", "")
+    if not isinstance(text_content, str):
+        return message
+
+    file_urls = extract_file_urls_from_content(text_content)
+    if not file_urls:
+        return message
+
+    clean_text = strip_file_url_markers(text_content)
+    parts: List[str] = [clean_text] if clean_text else []
+    for url in file_urls:
+        filename = urlparse(url).path.rsplit("/", 1)[-1] or "file"
+        result = process_file_for_multimodal(url, logger=logger, timeout=timeout)
+        if result is None:
+            parts.append(f"\n[附件: {filename}]\n[链接: {url}]\n[说明: 未能自动解析该附件内容]\n")
+        elif result.kind == "text":
+            parts.append(f"\n--- 文件: {filename} ---\n{result.data}\n--- 文件结束 ---\n")
+        else:
+            parts.append(
+                f"\n[附件: {filename}]\n[链接: {url}]\n[说明: 未能自动解析该附件内容]\n"
+                "（当前模型不支持图片输入，无法读取该附件内容；如需分析请换用多模态模型）\n"
+            )
+
+    return {"role": message.get("role", "user"), "content": "".join(parts).strip()}
+
+
+def convert_dialog_for_text_models(
+    dialogvo: List[Dict[str, Any]],
+    logger: Optional[logging.Logger] = None,
+) -> List[Dict[str, Any]]:
+    """为纯文本模型转换整个对话数组中的用户消息。"""
+    converted = []
+    for msg in dialogvo:
+        role = msg.get("role", "")
+        if role == "user":
+            converted.append(convert_user_message_for_text_model(msg, logger=logger))
         else:
             converted.append(msg)
     return converted
@@ -461,32 +733,42 @@ def convert_user_message_for_claude(
         content_array.append({"type": "text", "text": clean_text})
 
     for url in file_urls:
+        filename = urlparse(url).path.rsplit("/", 1)[-1] or "file"
         result = process_file_for_multimodal(url, logger=logger, timeout=timeout)
         if result is None:
-            filename = urlparse(url).path.rsplit("/", 1)[-1] or "file"
             content_array.append({
                 "type": "text",
-                "text": f"\n[附件: {filename}]\n[链接: {url}]\n",
+                "text": f"\n[附件: {filename}]\n[链接: {url}]\n[说明: 未能自动解析该附件内容]\n",
             })
             continue
 
-        if result.kind == "image":
-            # result.data 是 "data:<media_type>;base64,<b64data>" 格式
-            header, b64_data = result.data.split(",", 1)
-            media_type = header.split(";")[0].split(":")[1]
-            # Claude 严格限制 MIME 类型
-            if media_type not in CLAUDE_IMAGE_CONTENT_TYPES:
+        if result.kind in ("image", "images"):
+            data_urls = (
+                [result.data]
+                if result.kind == "image"
+                else (result.data if isinstance(result.data, list) else [])
+            )
+            if result.kind == "images":
                 content_array.append({
                     "type": "text",
-                    "text": f"\n[图片(格式 {media_type} 不受 Claude 支持)]: {url}\n",
+                    "text": f"\n[扫描件: {filename}] 已转为 {len(data_urls)} 页图片附后\n",
                 })
-                continue
-            content_array.append({
-                "type": "image",
-                "source": {"type": "base64", "media_type": media_type, "data": b64_data},
-            })
+            for data_url in data_urls:
+                # data_url 是 "data:<media_type>;base64,<b64data>" 格式
+                header, b64_data = data_url.split(",", 1)
+                media_type = header.split(";")[0].split(":")[1]
+                # Claude 严格限制 MIME 类型
+                if media_type not in CLAUDE_IMAGE_CONTENT_TYPES:
+                    content_array.append({
+                        "type": "text",
+                        "text": f"\n[图片(格式 {media_type} 不受 Claude 支持)]: {url}\n",
+                    })
+                    continue
+                content_array.append({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": media_type, "data": b64_data},
+                })
         elif result.kind == "text":
-            filename = urlparse(url).path.rsplit("/", 1)[-1] or "file"
             content_array.append({
                 "type": "text",
                 "text": f"\n--- 文件: {filename} ---\n{result.data}\n--- 文件结束 ---\n",

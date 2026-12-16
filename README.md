@@ -17,6 +17,7 @@
 - 多用户、多 Key、模型过滤与缓存
 - SSE 流式输出 + 浏览器 AbortController 取消
 - 多文件上传（`txt/pdf/png/jpg/jpeg/gif/ppt/pptx/md`，单次最多 20 个、单文件最大 50MB），附件在后续对话中继续可用
+- 附件自动转成模型可直接读取的内容：图片/扫描版 PDF 转 base64 图片，文本/PDF/PPTX 提取文本内联（不依赖模型访问公网链接）
 - 双 Token（opaque access/refresh）鉴权 + 401 自动刷新
 - Gemini `[FILE_URL:...]` 文本标记自动转多模态入参
 - 长会话 `/handoff` 上下文压缩（Claude 驱动）

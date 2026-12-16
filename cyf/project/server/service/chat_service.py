@@ -15,6 +15,7 @@ from service.message_normalizer import (
     build_parts_from_message,
     convert_dialog_for_claude,
     convert_dialog_for_multimodal,
+    convert_dialog_for_text_models,
     ensure_message_parts,
     is_multimodal_model,
     strip_file_url_markers,
@@ -50,10 +51,11 @@ def convert_message_for_gemini(message: dict) -> dict:
 def convert_dialog_for_model(dialogvo: list, model: str, logger=None) -> list:
     """根据模型类型转换对话格式。
 
-    - Claude 模型（model_grp=claude）：转换为 Claude 多模态格式
-    - Gemini 模型：转换为 {type: "file_url"} 格式
-    - 多模态模型（model_type=3）：将 [FILE_URL:...] 转为 base64 image_url 内容块
-    - 其他模型：保持原样
+    - Claude 模型（model_grp=claude）：Claude 多模态格式（图片 base64、文档提取文本）
+    - Gemini 模型：转换为 {type: "file_url"} 格式（Gemini 可直接访问附件 URL）
+    - 多模态模型（model_type=3）：图片/扫描版 PDF 页面转 base64 image_url，
+      文本文件与 PDF/PPTX 提取的文本直接内联（不再依赖模型访问公网链接）
+    - 其他文本模型：可读文本内联；图片保留链接并提示
     """
     if is_claude_model(model):
         return convert_dialog_for_claude(dialogvo, logger=logger)
@@ -61,7 +63,7 @@ def convert_dialog_for_model(dialogvo: list, model: str, logger=None) -> list:
         return [convert_message_for_gemini(msg) for msg in dialogvo]
     if is_multimodal_model(model):
         return convert_dialog_for_multimodal(dialogvo, logger=logger)
-    return dialogvo
+    return convert_dialog_for_text_models(dialogvo, logger=logger)
 
 
 def extract_title_from_dialog(dialogvo: list, max_length: int = 50) -> str:

@@ -9,7 +9,10 @@
 - 模型类型缓存查询
 """
 
+import base64
+import io
 import os
+import zipfile
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,7 +23,12 @@ from service.message_normalizer import (
     PART_IMAGE,
     PART_FILE,
     PART_ERROR,
+    MAX_ATTACHMENT_TEXT_CHARS,
     _FileResult,
+    _classify_file,
+    _extract_pdf_text,
+    _extract_pdf_page_images,
+    _truncate_inline_text,
     build_text_part,
     build_image_part,
     build_file_part,
@@ -28,11 +36,13 @@ from service.message_normalizer import (
     build_parts_from_message,
     extract_text_from_parts,
     ensure_message_parts,
-    _classify_file,
     extract_file_urls_from_content,
     strip_file_url_markers,
     convert_user_message_for_multimodal,
     convert_dialog_for_multimodal,
+    convert_user_message_for_claude,
+    convert_user_message_for_text_model,
+    convert_dialog_for_text_models,
     get_model_type_from_cache,
     is_multimodal_model,
     process_file_for_multimodal,
@@ -268,6 +278,16 @@ class TestClassifyFile:
 
     def test_extension_with_query_params(self):
         assert _classify_file("http://x.com/image.png?size=large", "") == "image"
+
+    def test_pdf_extension_is_document(self):
+        assert _classify_file("http://x.com/a.pdf", "") == "document"
+
+    def test_pptx_extension_is_document(self):
+        assert _classify_file("http://x.com/slides.pptx", "") == "document"
+        assert _classify_file("http://x.com/old.ppt", "") == "document"
+
+    def test_default_to_content_type_pdf(self):
+        assert _classify_file("http://x.com/file.bin", "application/pdf") == "document"
 
 
 # ============================================================================
@@ -792,3 +812,221 @@ class TestExtractSystemFromDialog:
 
         assert system_prompt is None
         assert len(cleaned) == 1
+
+
+
+# ============================================================================
+# 文档附件：PDF / PPTX 提取文本，扫描版 PDF 转页面图片
+# ============================================================================
+
+# 1x1 最小 JPEG（用于构造扫描版 PDF 的页面图片 XObject）
+_TINY_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oADAMBAAIAAwAAABD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/EB//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/EB//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/EB//2Q=="
+)
+
+
+def _build_minimal_pdf(objects):
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for index, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{index} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref_pos = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode()
+    return bytes(out)
+
+
+def _text_pdf(text="Hello PDF"):
+    content = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode()
+    return _build_minimal_pdf([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream",
+    ])
+
+
+def _scanned_pdf(jpeg=_TINY_JPEG):
+    return _build_minimal_pdf([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length "
+        + str(len(jpeg)).encode() + b" >>\nstream\n" + jpeg + b"\nendstream",
+        b"<< /Length 0 >>\nstream\n\nendstream",
+    ])
+
+
+def _pptx_bytes(slides):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for index, text in enumerate(slides, start=1):
+            xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r>"
+                f"<a:t>{text}</a:t>"
+                "</a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+            )
+            archive.writestr(f"ppt/slides/slide{index}.xml", xml)
+    return buf.getvalue()
+
+
+class TestDocumentAttachmentExtraction:
+    def _process(self, url, data, content_type="application/pdf"):
+        with patch("service.message_normalizer._read_local_upload", return_value=(data, content_type)):
+            return process_file_for_multimodal(url)
+
+    def test_pdf_with_text_layer_returns_text(self):
+        result = self._process("https://api.chat-h.cc/download/meeting.pdf", _text_pdf("Meeting minutes body"))
+
+        assert result.kind == "text"
+        assert "Meeting minutes body" in result.data
+
+    def test_scanned_pdf_returns_page_images(self):
+        result = self._process("https://api.chat-h.cc/download/scan.pdf", _scanned_pdf())
+
+        assert result.kind == "images"
+        assert len(result.data) == 1
+        assert result.data[0].startswith("data:image/jpeg;base64,")
+
+    def test_scanned_pdf_text_extraction_is_empty(self):
+        assert _extract_pdf_text(_scanned_pdf()) == ""
+
+    def test_scanned_pdf_page_images_extracted(self):
+        images = _extract_pdf_page_images(_scanned_pdf())
+        assert len(images) == 1
+        assert images[0].startswith("data:image/jpeg;base64,")
+
+    def test_pptx_text_is_extracted(self):
+        data = _pptx_bytes(["第一页标题", "第二页内容"])
+        result = self._process(
+            "https://api.chat-h.cc/download/deck.pptx",
+            data,
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        )
+
+        assert result.kind == "text"
+        assert "第一页标题" in result.data
+        assert "第二页内容" in result.data
+
+    def test_empty_pptx_returns_none(self):
+        result = self._process("https://api.chat-h.cc/download/empty.pptx", _pptx_bytes([]))
+        assert result is None
+
+    def test_old_ppt_returns_none(self):
+        result = self._process("https://api.chat-h.cc/download/old.ppt", b"legacy binary")
+        assert result is None
+
+    def test_text_file_is_truncated(self):
+        payload = ("a" * (MAX_ATTACHMENT_TEXT_CHARS + 50)).encode("utf-8")
+        result = self._process("https://api.chat-h.cc/download/big.txt", payload, "text/plain")
+
+        assert result.kind == "text"
+        assert "内容过长已截断" in result.data
+        assert len(result.data) < MAX_ATTACHMENT_TEXT_CHARS + 200
+
+    def test_truncate_inline_text_short_text_unchanged(self):
+        assert _truncate_inline_text("short") == "short"
+
+
+class TestDocumentAttachmentConverters:
+    def test_multimodal_expands_scanned_pdf_to_image_blocks(self):
+        payload = _FileResult("images", ["data:image/jpeg;base64,AAA", "data:image/jpeg;base64,BBB"])
+        with patch("service.message_normalizer.process_file_for_multimodal", return_value=payload):
+            result = convert_user_message_for_multimodal(
+                {"role": "user", "content": "看看这份扫描件\n[FILE_URL:https://api.chat-h.cc/download/scan.pdf]"}
+            )
+
+        blocks = result["content"]
+        assert blocks[0] == {"type": "text", "text": "看看这份扫描件"}
+        assert blocks[1]["type"] == "text"
+        assert "扫描件" in blocks[1]["text"]
+        assert blocks[2] == {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAA"}}
+        assert blocks[3] == {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BBB"}}
+
+    def test_multimodal_inlines_pdf_text(self):
+        with patch("service.message_normalizer.process_file_for_multimodal", return_value=_FileResult("text", "PDF 正文")):
+            result = convert_user_message_for_multimodal(
+                {"role": "user", "content": "总结\n[FILE_URL:https://api.chat-h.cc/download/meeting.pdf]"}
+            )
+
+        blocks = result["content"]
+        assert any(block.get("type") == "text" and "PDF 正文" in block.get("text", "") for block in blocks)
+
+    def test_claude_expands_scanned_pdf_to_image_blocks(self):
+        payload = _FileResult("images", ["data:image/jpeg;base64,AAA", "data:image/png;base64,BBB"])
+        with patch("service.message_normalizer.process_file_for_multimodal", return_value=payload):
+            result = convert_user_message_for_claude(
+                {"role": "user", "content": "看看\n[FILE_URL:https://api.chat-h.cc/download/scan.pdf]"}
+            )
+
+        blocks = result["content"]
+        assert blocks[1]["type"] == "text"
+        assert "扫描件" in blocks[1]["text"]
+        assert blocks[2]["type"] == "image"
+        assert blocks[2]["source"]["media_type"] == "image/jpeg"
+        assert blocks[3]["type"] == "image"
+        assert blocks[3]["source"]["media_type"] == "image/png"
+
+    def test_text_model_inlines_document_text(self):
+        with patch("service.message_normalizer.process_file_for_multimodal", return_value=_FileResult("text", "会议纪要内容")):
+            result = convert_user_message_for_text_model(
+                {"role": "user", "content": "总结\n[FILE_URL:https://api.chat-h.cc/download/meeting.pdf]"}
+            )
+
+        assert result["role"] == "user"
+        assert isinstance(result["content"], str)
+        assert "会议纪要内容" in result["content"]
+        assert "[FILE_URL:" not in result["content"]
+
+    def test_text_model_keeps_link_for_image(self):
+        with patch("service.message_normalizer.process_file_for_multimodal", return_value=_FileResult("image", "data:image/png;base64,AAA")):
+            result = convert_user_message_for_text_model(
+                {"role": "user", "content": "看看\n[FILE_URL:https://api.chat-h.cc/download/a.png]"}
+            )
+
+        assert "https://api.chat-h.cc/download/a.png" in result["content"]
+        assert "不支持图片输入" in result["content"]
+
+    def test_convert_dialog_for_model_routes_text_models(self):
+        from service import chat_service
+
+        dialog = [{"role": "user", "content": "总结\n[FILE_URL:https://api.chat-h.cc/download/meeting.pdf]"}]
+        with patch.object(chat_service, "is_claude_model", return_value=False), \
+             patch.object(chat_service, "is_gemini_model", return_value=False), \
+             patch.object(chat_service, "is_multimodal_model", return_value=False), \
+             patch("service.message_normalizer.process_file_for_multimodal", return_value=_FileResult("text", "PDF 正文")):
+            result = chat_service.convert_dialog_for_model(dialog, "deepseek-v4-flash-0731")
+
+        assert "PDF 正文" in result[0]["content"]
+        assert "[FILE_URL:" not in result[0]["content"]
+
+    def test_convert_dialog_for_model_multimodal_inlines_document(self):
+        from service import chat_service
+
+        dialog = [{"role": "user", "content": "总结\n[FILE_URL:https://api.chat-h.cc/download/meeting.pdf]"}]
+        with patch.object(chat_service, "is_claude_model", return_value=False), \
+             patch.object(chat_service, "is_gemini_model", return_value=False), \
+             patch.object(chat_service, "is_multimodal_model", return_value=True), \
+             patch("service.message_normalizer.process_file_for_multimodal", return_value=_FileResult("text", "PDF 正文")):
+            result = chat_service.convert_dialog_for_model(dialog, "gpt-6.1-sol")
+
+        blocks = result[0]["content"]
+        assert isinstance(blocks, list)
+        assert any(block.get("type") == "text" and "PDF 正文" in block.get("text", "") for block in blocks)
+
+    def test_convert_dialog_for_text_models_keeps_non_user_messages(self):
+        dialog = [
+            {"role": "system", "content": "sys"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "plain text"},
+        ]
+        result = convert_dialog_for_text_models(dialog)
+        assert result == dialog
